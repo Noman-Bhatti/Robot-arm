@@ -30,6 +30,10 @@ N = len(ARM_JOINTS)
 # When moving to hardware, the start pose is read from the arm instead.
 REST = np.radians([0.0, -90.0, 60.0, 80.0, 0.0])
 
+# Pose the REAL arm goes to first, out of its folded rest. Same side as the real
+# rest (wrist negative) so leaving rest is a short ~25 deg move, not a wrist flip.
+READY = np.radians([0.0, -80.0, 75.0, -75.0, 0.0])
+
 
 @dataclass
 class Limits:
@@ -190,17 +194,45 @@ class SO101:
         return []
 
     # ---------- full pipeline ----------
-    def plan_joints(self, q_goal, q_current):
-        """Move to a given joint pose (e.g. REST), with the same safety checks."""
+    def plan_joints(self, q_goal, q_current, leaving_rest=False,
+                    max_overshoot=np.radians(20), max_unsafe_frac=0.6):
+        """Move to a given joint pose (e.g. READY), with the same safety checks.
+
+        leaving_rest=True is for the first move out of the real arm's folded rest
+        pose, which sits a few degrees past the model's limits and overlaps its
+        coarse collision boxes. Then the start may violate joint limits (by at most
+        max_overshoot) and self-clearance, but: no table contact at any point, the
+        path must become fully safe within the first max_unsafe_frac of the move,
+        and every waypoint after that must be safe."""
         q_goal, q_current = np.asarray(q_goal, float), np.asarray(q_current, float)
-        problems = (["start pose unsafe: " + p for p in self.check_pose(q_current)]
-                    or ["goal pose unsafe: " + p for p in self.check_pose(q_goal)])
-        if problems:
-            return Plan(False, problems=problems)
+        goal_problems = self.check_pose(q_goal)
+        if goal_problems:
+            return Plan(False, problems=["goal pose unsafe: " + p for p in goal_problems])
+        if not leaving_rest:
+            start_problems = self.check_pose(q_current)
+            if start_problems:
+                return Plan(False, problems=["start pose unsafe: " + p for p in start_problems])
+            t, traj = self.plan_trajectory(q_current, q_goal)
+            problems = self.check_trajectory(traj)
+            return Plan(not problems, q_goal if not problems else None, t, traj, problems=problems)
+
+        over = np.maximum(self.lo - q_current, q_current - self.hi)
+        if over.max() > max_overshoot:
+            j = int(over.argmax())
+            return Plan(False, problems=[f"start: {ARM_JOINTS[j]} is {np.degrees(over[j]):.1f} deg past "
+                                         f"its limit (> {np.degrees(max_overshoot):.0f} allowed)"])
         t, traj = self.plan_trajectory(q_current, q_goal)
-        problems = self.check_trajectory(traj)
-        if problems:
-            return Plan(False, problems=problems)
+        first_safe = None
+        for k, q in enumerate(traj):
+            p = self.check_pose(q)
+            if any("table" in m or "world" in m for m in p):
+                return Plan(False, problems=[f"waypoint {k}: {m}" for m in p])
+            if not p and first_safe is None:
+                first_safe = k
+            if p and first_safe is not None:
+                return Plan(False, problems=[f"waypoint {k} unsafe after leaving rest: {m}" for m in p])
+        if first_safe is None or first_safe > max_unsafe_frac * (len(traj) - 1):
+            return Plan(False, problems=[f"path only becomes safe at waypoint {first_safe} of {len(traj)-1}"])
         return Plan(True, q_goal, t, traj)
 
     def plan(self, target, q_current, n_random_seeds=20, rng_seed=0):
