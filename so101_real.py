@@ -53,6 +53,13 @@ class RealSO101:
         deg = np.array([pos[j] for j in ARM_JOINTS])
         return SIGN * np.radians(deg) + OFFSET
 
+    def read_gripper(self, sim_range):
+        """Gripper as a sim joint angle (rad). LeRobot reports 0 (closed) .. 100 (open);
+        mapped linearly onto the sim gripper joint's range."""
+        g = self.bus.sync_read("Present_Position", "gripper")["gripper"]
+        lo, hi = sim_range
+        return lo + (hi - lo) * np.clip(g, 0, 100) / 100
+
     def __enter__(self):
         self.connect()
         return self
