@@ -57,8 +57,25 @@ def preview(arm, moves, viewer, dt):
         time.sleep(0.5)
 
 
-def execute(arm, real, moves, viewer, q_rest):
+def run_move(arm, real, name, plan, viewer=None):
+    """Stream one checked plan to the real arm at plan rate, then let it settle."""
     dt = arm.lim.dt
+    print(f"  {name}  ({plan.times[-1]:.1f} s)")
+    t_start = time.perf_counter()
+    for k, q in enumerate(plan.traj):
+        q_now = real.command_q(q)
+        if viewer is not None and viewer.is_running():
+            arm._set(q_now)                        # viewer shows the REAL arm
+            viewer.sync()
+        sleep = t_start + (k + 1) * dt - time.perf_counter()
+        if sleep > 0:
+            time.sleep(sleep)
+    time.sleep(0.7)                                # settle
+    err = np.degrees(np.abs(real.read_q() - plan.traj[-1]))
+    print(f"     settled, joint error (deg): {np.round(err, 1)}")
+
+
+def execute(arm, real, moves, viewer, q_rest):
     real.hold_here()
     time.sleep(0.5)
     jump = np.degrees(np.abs(real.read_q() - q_rest)).max()
@@ -67,19 +84,7 @@ def execute(arm, real, moves, viewer, q_rest):
     print("torque on, holding at rest")
 
     for name, plan in moves:
-        print(f"  {name}  ({plan.times[-1]:.1f} s)")
-        t_start = time.perf_counter()
-        for k, q in enumerate(plan.traj):
-            q_now = real.command_q(q)
-            if viewer is not None and viewer.is_running():
-                arm._set(q_now)                    # viewer shows the REAL arm
-                viewer.sync()
-            sleep = t_start + (k + 1) * dt - time.perf_counter()
-            if sleep > 0:
-                time.sleep(sleep)
-        time.sleep(0.7)                            # settle
-        err = np.degrees(np.abs(real.read_q() - plan.traj[-1]))
-        print(f"     settled, joint error (deg): {np.round(err, 1)}")
+        run_move(arm, real, name, plan, viewer)
         if plan.ik is not None:                    # the IK move: compare with the target
             tip = arm.fk(real.read_q())
             print(f"     tip by FK of measured joints: {np.round(tip, 3)} m")

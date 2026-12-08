@@ -65,9 +65,21 @@ class Plan:
     problems: list = field(default_factory=list)
 
 
+def load_model(scene):
+    """Load normally; if MuJoCo can't open the path itself (Windows Python on a
+    \\\\wsl.localhost\\ path), read the files in Python and load from memory."""
+    try:
+        return mujoco.MjModel.from_xml_path(str(scene))
+    except ValueError:
+        scene = Path(scene)
+        assets = {p.relative_to(scene.parent).as_posix(): p.read_bytes()
+                  for p in scene.parent.rglob("*") if p.is_file()}
+        return mujoco.MjModel.from_xml_string(scene.read_text(), assets)
+
+
 class SO101:
     def __init__(self, scene=SCENE, limits=None):
-        self.model = mujoco.MjModel.from_xml_path(str(scene))
+        self.model = load_model(scene)
         self.data = mujoco.MjData(self.model)
         self.lim = limits or Limits()
         self.ee = self.model.site("gripperframe").id
@@ -235,7 +247,7 @@ class SO101:
             return Plan(False, problems=[f"path only becomes safe at waypoint {first_safe} of {len(traj)-1}"])
         return Plan(True, q_goal, t, traj)
 
-    def plan(self, target, q_current, n_random_seeds=20, rng_seed=0):
+    def plan(self, target, q_current, n_random_seeds=20, rng_seed=0, tol=5e-4):
         """IK from the current pose first; if that solution or the path to it is
         unsafe, retry from other seeds and keep the safe one needing least motion."""
         q_current = np.asarray(q_current, float)
@@ -256,7 +268,7 @@ class SO101:
         seeds = [q_current] + [rng.uniform(self.lo, self.hi) for _ in range(n_random_seeds)]
         best, problems = None, []
         for seed in seeds:
-            res = self.ik(target, seed)
+            res = self.ik(target, seed, tol=tol)
             if not res.success:
                 problems.append(res.reason)
                 continue

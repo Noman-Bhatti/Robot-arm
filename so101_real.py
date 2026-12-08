@@ -12,14 +12,16 @@ Angles: LeRobot DEGREES mode (0 = middle of the calibrated range), the same
 convention as the so101_new_calib MuJoCo model.
 """
 import json
+import os
 from pathlib import Path
 
 import numpy as np
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
+from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+from lerobot.motors.feetech import FeetechMotorsBus      # the SO-101's STS3215 servos
 
 from so101_ik import ARM_JOINTS
 
-PORT = "/dev/ttyACM0"
+PORT = "COM3" if os.name == "nt" else "/dev/ttyACM0"     # Windows / Linux
 CALIBRATION = Path("~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_follower.json").expanduser()
 TICKS_PER_TURN = 4095            # STS3215 resolution - 1, as LeRobot uses for DEGREES
 MAX_STEP_DEG = 8.0               # refuse any command further than this from the present position
@@ -35,12 +37,13 @@ class SafetyStop(RuntimeError):
 
 
 class RealSO101:
-    def __init__(self, port=PORT, calibration=CALIBRATION):
+    def __init__(self, port=None, calibration=CALIBRATION):
+        port = port or PORT
         self.cal = {k: MotorCalibration(**v) for k, v in json.loads(Path(calibration).read_text()).items()}
         deg = MotorNormMode.DEGREES
         motors = {name: Motor(i + 1, "sts3215", deg) for i, name in enumerate(ARM_JOINTS)}
         motors["gripper"] = Motor(6, "sts3215", MotorNormMode.RANGE_0_100)
-        self.bus = SerialMotorsBus(port=port, motors=motors, calibration=self.cal)
+        self.bus = FeetechMotorsBus(port=port, motors=motors, calibration=self.cal)
 
     # ---------- connection ----------
     def connect(self):
