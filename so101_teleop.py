@@ -14,10 +14,15 @@ Green = the arm is going there. Red = rejected: the arm stays at the last good t
     python so101_teleop.py              sim only, arm untouched
     python so101_teleop.py --execute    real arm follows (asks to confirm)
 
+    python so101_teleop.py --release    torque off only (if it was ever left on)
+
 Real arm: rest -> READY -> follow the sphere -> (close viewer) -> READY -> rest -> torque off.
-Ctrl+C or any error: the arm stops and holds, then you support it and release.
+The viewer runs in a separate process: if it is closed, crashes or freezes, the arm
+still goes home. Ctrl+C or any error: the arm stops and holds, then you support it
+and release.
 """
 import argparse
+import multiprocessing as mp
 import time
 
 import mujoco
@@ -30,44 +35,95 @@ GREEN = [0.1, 0.9, 0.1, 0.8]
 RED = [1.0, 0.1, 0.1, 0.8]
 
 
-def teleop(arm, viewer, q, real=None):
-    """Follow the sphere until the viewer is closed. Returns the last commanded pose."""
-    marker = arm.model.geom("target_marker").id
+def viewer_process(to_viewer, from_viewer):
+    """The GUI, in its own process: the arm's safety never depends on it.
+    Shared memory, no messages, so neither side can ever block the other:
+      from_viewer = [sphere x, y, z, heartbeat]   written here, read by the arm process
+      to_viewer   = [q (5 joints), ok]             written by the arm process, read here"""
+    try:
+        arm = SO101()
+        marker = arm.model.geom("target_marker").id
+        q = np.array(to_viewer[:5])
+        with mujoco.viewer.launch_passive(arm.model, arm.data) as viewer:
+            with viewer.lock():
+                arm.data.mocap_pos[0] = arm.fk(q)            # sphere starts at the gripper
+                arm._set(q)
+            beat = 0
+            while viewer.is_running():
+                viewer.sync()
+                with viewer.lock():
+                    mujoco.mjv_applyPerturbPose(arm.model, arm.data, viewer.perturb, 1)  # mouse drag
+                    beat += 1
+                    from_viewer[:] = [*arm.data.mocap_pos[0], beat]
+                    state = to_viewer[:]
+                    arm.model.geom_rgba[marker] = GREEN if state[5] else RED
+                    arm._set(np.array(state[:5]))
+                time.sleep(arm.lim.dt)
+    except KeyboardInterrupt:
+        pass
+
+
+def teleop(arm, proc, to_viewer, from_viewer, q, real=None):
+    """Follow the sphere until the viewer is gone: closed, crashed, or frozen for 1 s.
+    Returns the last commanded pose."""
     max_step = arm.lim.max_vel * arm.lim.dt                  # biggest joint change per tick
     q_goal, last_target, ok = q.copy(), None, True
-    with viewer.lock():
-        arm.data.mocap_pos[0] = arm.fk(q)                    # sphere starts at the gripper
-        arm._set(q)
+    to_viewer[:] = [*q, 1.0]
+    t_start = time.perf_counter()
+    while from_viewer[3] == 0:                               # window takes a few s to open
+        if not proc.is_alive() or time.perf_counter() - t_start > 60:
+            print("viewer did not start")
+            return q
+        time.sleep(0.05)
+    beat, last_heard = 0, time.perf_counter()
 
-    while viewer.is_running():
+    while True:
         t0 = time.perf_counter()
-        viewer.sync()
-        with viewer.lock():
-            mujoco.mjv_applyPerturbPose(arm.model, arm.data, viewer.perturb, 1)   # mouse drag
-            target = arm.data.mocap_pos[0].copy()
-            if last_target is None or np.linalg.norm(target - last_target) > 1e-4:
-                last_target = target
-                # no random seeds: only solutions reachable smoothly from where the arm is.
-                # 2 mm tolerance: finer than the servos can position the tip anyway
-                plan = arm.plan(target, q, n_random_seeds=0, tol=2e-3)
-                if plan.ok:
-                    q_goal = plan.q_goal
-                elif ok:
-                    print("rejected:", plan.problems[-1])
-                ok = plan.ok
-                arm.model.geom_rgba[marker] = GREEN if ok else RED
+        *target, new_beat = from_viewer[:]
+        if new_beat != beat:
+            beat, last_heard = new_beat, t0
+        if not proc.is_alive():
+            print("viewer closed")
+            return q
+        if t0 - last_heard > 1.0:
+            print("viewer stopped responding")
+            return q
+        target = np.array(target)
 
-            d = q_goal - q
-            q_next = q + d * min(1.0, max_step / max(np.abs(d).max(), 1e-9))
-            if arm.check_pose(q_next):                       # never send an unchecked pose
-                q_goal = q                                   # hold
-            else:
-                q = q_next
-            if real is not None:
-                real.command_q(q)
-            arm._set(q)
+        if last_target is None or np.linalg.norm(target - last_target) > 1e-4:
+            last_target = target
+            # no random seeds: only solutions reachable smoothly from where the arm is.
+            # 2 mm tolerance: finer than the servos can position the tip anyway
+            plan = arm.plan(target, q, n_random_seeds=0, tol=2e-3)
+            if plan.ok:
+                q_goal = plan.q_goal
+            elif ok:
+                print("rejected:", plan.problems[-1])
+            ok = plan.ok
+
+        d = q_goal - q
+        q_next = q + d * min(1.0, max_step / max(np.abs(d).max(), 1e-9))
+        if arm.check_pose(q_next):                           # never send an unchecked pose
+            q_goal = q                                       # hold
+        else:
+            q = q_next
+        if real is not None:
+            real.command_q(q)
+        to_viewer[:] = [*q, float(ok)]
         time.sleep(max(0.0, arm.lim.dt - (time.perf_counter() - t0)))
-    return q
+
+
+def run_teleop(arm, q, real=None):
+    """Start the viewer process, follow it, and make sure it is gone afterwards."""
+    to_viewer, from_viewer = mp.Array("d", 6), mp.Array("d", 4)
+    proc = mp.Process(target=viewer_process, args=(to_viewer, from_viewer), daemon=True)
+    proc.start()
+    try:
+        return teleop(arm, proc, to_viewer, from_viewer, q, real)
+    finally:
+        proc.join(timeout=2)
+        if proc.is_alive():
+            proc.terminate()
 
 
 def run_real(arm, speed, port):
@@ -105,8 +161,7 @@ def run_real(arm, speed, port):
                 raise SafetyStop(f"arm moved {jump:.1f} deg on torque-on")
             run_move(arm, real, "rest -> READY", leave)
 
-            with mujoco.viewer.launch_passive(arm.model, arm.data) as viewer:
-                q_end = teleop(arm, viewer, READY.copy(), real)
+            q_end = run_teleop(arm, READY.copy(), real)
 
             back = arm.plan_joints(READY, q_end)
             if not back.ok:
@@ -134,14 +189,21 @@ def main():
     ap.add_argument("--execute", action="store_true", help="the real arm follows the sphere")
     ap.add_argument("--speed", type=float, default=20.0, help="max joint speed, deg/s (default 20)")
     ap.add_argument("--port", help="arm serial port (default: COM3 on Windows, /dev/ttyACM0 on Linux)")
+    ap.add_argument("--release", action="store_true", help="just turn arm torque off (support the arm first)")
     args = ap.parse_args()
+    if args.release:
+        from so101_real import RealSO101
+        with RealSO101(port=args.port) as real:
+            input("Support the arm with your hand, then press Enter to turn torque off...")
+            real.release()
+            print("torque off")
+        return
     arm = SO101(limits=Limits(max_vel=np.radians(args.speed), max_acc=np.radians(2 * args.speed)))
     if args.execute:
         run_real(arm, args.speed, args.port)
     else:
         print("sim only (add --execute for the real arm). Double-click the sphere, Ctrl+right-drag it.")
-        with mujoco.viewer.launch_passive(arm.model, arm.data) as viewer:
-            teleop(arm, viewer, READY.copy())
+        run_teleop(arm, READY.copy())
 
 
 if __name__ == "__main__":
