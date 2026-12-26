@@ -3,8 +3,8 @@
   * spikes: a single wild reading is dropped, by using the middle one (median) of the last few.
   * smoothing: strong when the arm is still (no shaking), light when it moves fast (little
     delay). This is the "One Euro" filter, made for this kind of tracking.
-  * holding: when the arm is lost, the output freezes at once, and only follows again
-    after GOOD_FRAMES good frames in a row.
+  * holding: when the hand is not seen, the output freezes at once. A gap shorter than
+    MAX_GAP is just bridged; after a longer one it needs GOOD_FRAMES good frames in a row.
 
 Tuning: arm still but numbers shake  -> lower MIN_CUTOFF
         numbers lag behind the arm   -> raise the SPEED_GAIN
@@ -14,7 +14,8 @@ from collections import deque
 
 import numpy as np
 
-GOOD_FRAMES = 5                  # about 1/3 s at 15 fps
+GOOD_FRAMES = 10                 # about 1/3 s at 30 fps
+MAX_GAP = 0.25                   # s
 MOVE_MEDIAN = 3                  # frames, adds about 1 frame of delay
 ROLL_MEDIAN = 5                  # rotation has more spikes; adds about 2 frames
 MIN_CUTOFF = 1.0                 # Hz, smoothing when still (lower = smoother, slower)
@@ -57,30 +58,27 @@ class ArmSignal:
     to follow: they hold their last good value while tracked is False (NaN until the first)."""
 
     def __init__(self):
-        self.side_filter = OneEuro(MOVE_SPEED_GAIN, MOVE_MEDIAN)     # right, up
-        self.depth_filter = OneEuro(MOVE_SPEED_GAIN, MOVE_MEDIAN)
+        self.move_filter = OneEuro(MOVE_SPEED_GAIN, MOVE_MEDIAN)
         self.roll_filter = OneEuro(ROLL_SPEED_GAIN, ROLL_MEDIAN)
         self.move, self.roll = np.full(3, np.nan), np.nan
-        self.tracked, self.good = False, 0
+        self.tracked, self.good, self.last_seen = False, 0, -np.inf
 
     def update(self, move, roll, t):
-        """move = None if the arm is lost. If only the hand is not seen, move[2] = NaN and
-        roll = None: those two then hold their last value while right/up go on."""
+        """move = None if the hand is not seen, roll = None if only its rotation is unknown."""
         if move is None:
-            self.tracked, self.good = False, 0
+            if not self.tracked or t - self.last_seen > MAX_GAP:
+                self.tracked, self.good = False, 0
             return
-        if self.good == 0:                           # just found again: forget the old arm
-            for f in (self.side_filter, self.depth_filter, self.roll_filter):
-                f.reset()
+        if self.good == 0:                           # just found again: forget the old position
+            self.move_filter.reset()
+            self.roll_filter.reset()
         self.good += 1
-        side = self.side_filter(move[:2], t)
-        if np.isfinite(move[2]):
-            self.depth_filter(move[2], t)
-        depth = self.depth_filter.x                  # None = hand not seen since the arm was found
-        self.tracked = self.good >= GOOD_FRAMES and depth is not None
+        self.last_seen = t
+        self.tracked = self.good >= GOOD_FRAMES
+        move = self.move_filter(move, t)
         if roll is not None:
             roll = self.roll_filter(roll, t)
         if self.tracked:
-            self.move = np.array([*side, depth])
+            self.move = move
             if roll is not None:
                 self.roll = float(roll)

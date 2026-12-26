@@ -3,7 +3,7 @@
     C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera/arm_tracker.py
 
 Pick the camera and which arm to follow from the dropdowns.
-Green = tracking. Orange = arm found, waiting for a few good frames. Red LOST = the arm is
+Green = tracking. Orange = arm found, waiting for a steady view of the hand. Red LOST = the arm is
 hidden or out of the picture, and the numbers hold their last value.
 
 Hold SPACE (with this window selected) to move the robot program's target, see
@@ -15,9 +15,9 @@ Record saves every frame, raw and smoothed, to camera/recordings/ (numbers only,
 measure_wobble.py reads those files.
 
 Under the status, smoothed and from your point of view:
-  right / up             wrist position from the shoulder, cm
-  distance               camera to hand, cm, from how big the hand looks. The body model's
-                         own depth was far worse: 20 cm reaches measured -4 to +10 cm
+  right / up / distance  wrist position from the camera, cm. Distance comes from how big the
+                         hand looks, right/up from where it is in the picture. The body
+                         model's 3D guess wobbles more, so it only picks which hand to follow
   rotation               0 = palm down, or palm to the camera if the hand points up;
                          + = clockwise. Holds its last value while the hand is not seen
 
@@ -41,7 +41,7 @@ from mediapipe.tasks.python import BaseOptions, vision
 from PIL import Image, ImageTk
 from pygrabber.dshow_graph import FilterGraph
 
-from camera_check import open_camera, read_frame
+from camera_check import close_camera, open_camera, read_frame
 from smoothing import ArmSignal
 from wrist_link import WristSender
 
@@ -51,9 +51,8 @@ JOINTS = {"left": (11, 13, 15), "right": (12, 14, 16)}      # pose: shoulder, el
 HAND_WRIST, INDEX, MIDDLE, PINKY = 0, 5, 9, 17              # hand: wrist and knuckles
 MIN_VISIBILITY = 0.6             # below this for any of the three joints = lost
 MAX_HAND_GAP = 0.15              # hand must be this close to the arm's wrist (x picture width)
-# Calibration, from 20 cm reaches (recording 20261226-175130)
-FOCAL = 600                      # camera focal length in pixels at 640 wide: gave 19.6 cm
-SIDE_SCALE = 20 / 16.2           # the body model measured 16.2 cm (sideways; up assumed the same)
+FOCAL = 600                      # camera focal length in pixels at 640 wide. Checked: 20 cm
+                                 # reaches measured 19.6 cm (recording 20261226-175130)
 GREEN = (0, 220, 0)              # BGR
 ORANGE = (0, 160, 255)
 
@@ -61,8 +60,8 @@ ORANGE = (0, 160, 255)
 @dataclass
 class Arm:
     points: list                 # shoulder, elbow, wrist in pixels
-    move: np.ndarray             # cm: right, up (from the shoulder), forward (minus the distance
-                                 # to the camera, NaN = hand not seen)
+    body: np.ndarray             # wrist from shoulder by the body model, cm: only recorded, to compare
+    move: np.ndarray | None = None   # hand from camera, cm: right, up, forward. None = hand not seen
     knuckles: list | None = None # index and pinky knuckle in pixels, None = hand not seen
     roll: float | None = None    # wrist rotation, degrees
 
@@ -138,8 +137,7 @@ def find_arm(pose, hands, frame, t_ms, side):
 
     shoulder, _, wrist = [xyz(body.pose_world_landmarks[0][i]) for i in JOINTS[side]]
     # you face the camera: your right is the picture's left, and y points down
-    arm = Arm([pixel(p) for p in joints], -100 * SIDE_SCALE * (wrist - shoulder))
-    arm.move[2] = np.nan
+    arm = Arm([pixel(p) for p in joints], -100 * (wrist - shoulder))
 
     # of the hands in view, take the one on the end of this arm
     found = hands.detect_for_video(image, t_ms)
@@ -150,7 +148,10 @@ def find_arm(pose, hands, frame, t_ms, side):
             best = gap
             arm.knuckles = [pixel(flat[INDEX]), pixel(flat[PINKY])]
             arm.roll = wrist_roll(solid, side)
-            arm.move[2] = -hand_distance(flat, solid, w, h)
+            distance = hand_distance(flat, solid, w, h)
+            if np.isfinite(distance):
+                x, y = flat[HAND_WRIST].x * w - w / 2, flat[HAND_WRIST].y * h - h / 2
+                arm.move = np.array([-x * distance / FOCAL, -y * distance / FOCAL, -distance])
     return arm
 
 
@@ -174,11 +175,13 @@ class Recording:
         self.file = open(self.path, "w", newline="")
         self.csv = csv.writer(self.file)
         names = ["right", "up", "forward", "roll"]
-        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names])
+        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names]
+                          + ["body_right", "body_up", "body_forward"])
 
     def add(self, t, arm, signal):
-        raw = [*arm.move, np.nan if arm.roll is None else arm.roll] if arm else [np.nan] * 4
-        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in [*raw, *signal.move, signal.roll]]
+        raw = [*arm.move, np.nan if arm.roll is None else arm.roll] if arm and arm.move is not None else [np.nan] * 4
+        body = arm.body if arm else [np.nan] * 3
+        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in [*raw, *signal.move, signal.roll, *body]]
         self.csv.writerow([f"{t:.4f}", int(signal.tracked)] + cells)
 
     def close(self):
@@ -220,7 +223,7 @@ class Tracker(threading.Thread):
             if self.recording:
                 self.recording.close()
             if cap is not None:
-                cap.release()
+                close_camera(cap)
 
     def loop(self, cap, pose, hands):
         t_start = last = time.perf_counter()
@@ -325,7 +328,7 @@ class App:
             self.photo = ImageTk.PhotoImage(Image.fromarray(picture))    # keep a reference or Tk drops it
             self.video.config(image=self.photo)
             word, color = (("tracking", "green") if tracked else
-                           ("finding arm", "orange") if arm else ("LOST, holding", "red"))
+                           ("finding hand", "orange") if arm else ("LOST, holding", "red"))
             self.status.config(text=f"{word}   {fps:.0f} fps   "
                                     f"{'MOVING ROBOT TARGET' if self.tracker.follow else 'hold space to move'}", fg=color)
             right, up, forward, roll = numbers
