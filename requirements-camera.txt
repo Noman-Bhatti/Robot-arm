@@ -1,0 +1,5 @@
+# Camera side only (Windows). Keep this in its own environment: mediapipe installs a
+# different OpenCV than the one LeRobot uses.
+mediapipe==1.5.0
+pygrabber==0.2      # camera names for the dropdown
+pillow              # video picture in the tkinter window
