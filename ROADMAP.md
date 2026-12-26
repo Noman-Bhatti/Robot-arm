@@ -1,7 +1,7 @@
 # Roadmap: the SO-101 copies my arm via a camera
 
 **Goal:** a webcam watches a person's arm (MediaPipe Pose) and the robot's gripper
-follows their wrist, first in MuJoCo, then on the real arm.
+follows their wrist, position and rotation, first in MuJoCo, then on the real arm.
 
 **Approach:** `robot/so101_teleop.py` already makes the sim and real arm follow a moving 3D
 point, with safety checks. Today that point is a sphere dragged with the mouse. This
@@ -12,10 +12,11 @@ project replaces the mouse with a wrist, and reuses the IK, safety and motor cod
 Finish each one before starting the next.
 
 - [ ] **1. See the arm.** Webcam + MediaPipe Pose, with shoulder, elbow and wrist drawn
-  on the video. No robot code.
-  - Done when: it tracks steadily for 30 s, and hiding the arm shows "lost".
-- [ ] **2. Get a clean signal.** Wrist position minus shoulder position in 3D, smoothed
-  and recorded to a file.
+  on the video, plus wrist rotation from the MediaPipe hand model. No robot code.
+  - Done when: it tracks steadily for 30 s, hiding the arm shows "lost", and turning the
+    palm changes the rotation smoothly.
+- [ ] **2. Get a clean signal.** Wrist position minus shoulder position in 3D and
+  wrist rotation, smoothed and recorded to a file.
   - Done when: jitter with the arm held still has been measured and written down here,
     and left/right, up/down and forward/back have the correct signs.
 - [ ] **3. Move only the sphere.** Map wrist motion to robot coordinates and scale it to
@@ -29,7 +30,7 @@ Finish each one before starting the next.
   - Done when: it runs for 2 minutes, and holds still when tracking drops.
 - [ ] **6. Real arm, left/right and up/down only.** Slow, with depth fixed.
   - Done when: it follows smoothly and returns to rest safely.
-- [ ] **7. Real arm in full 3D,** then pinch to close the gripper.
+- [ ] **7. Real arm in full 3D,** then open/closed hand = open/closed claw.
   - Done when: it can pick up an object.
 
 ## Design decisions
@@ -40,6 +41,9 @@ Finish each one before starting the next.
 - **Relative motion with a "clutch".** Hold a key to follow; movement counts from
   wherever the hand is when the key is pressed. Otherwise the arm would head for the
   hand's position as soon as it starts.
+- **Wrist rotation drives the `wrist_roll` joint directly.** The IK only solves for
+  position, so rotation is a separate input. To be added in milestone 4.
+- **Open/closed hand comes later.** Tracking movement and rotation comes first.
 - **Losing tracking means "hold still".** The teleop loop currently treats a silent
   viewer as "finished, go home", so the camera needs a separate tracking-lost state.
 - **Run the camera code in Windows Python.** WSL2 doesn't normally see webcams.

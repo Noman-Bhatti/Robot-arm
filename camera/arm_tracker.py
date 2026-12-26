@@ -1,67 +1,138 @@
-"""Milestone 1: pick a camera, see your shoulder, elbow and wrist tracked. No robot code.
+"""Milestone 1: track one arm with a webcam: movement and wrist rotation. No robot code.
 
     C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera/arm_tracker.py
 
 Pick the camera and which arm to follow from the dropdowns.
 Green = tracking. Red LOST = the arm is hidden or out of the picture.
 
+Under the status, all raw (not smoothed yet) and from your point of view:
+  right / up / forward   wrist position from the shoulder, cm (forward = towards the camera)
+  rotation               0 = palm down, or palm to the camera if the hand points up;
+                         + = clockwise. "--" = hand not seen, the arm can still be tracked
+
 The camera and MediaPipe run in their own thread, so a slow camera never freezes the
-window. Needs models/pose_landmarker_full.task, from:
-https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+window. Needs two model files in models/, from https://storage.googleapis.com/mediapipe-models/
+  pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+  hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
 """
 import threading
 import time
 import tkinter as tk
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import ttk
 
 import cv2
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks.python import BaseOptions, vision
 from PIL import Image, ImageTk
 from pygrabber.dshow_graph import FilterGraph
 
 from camera_check import open_camera, read_frame
 
-MODEL = Path(__file__).parent / "models/pose_landmarker_full.task"
-JOINTS = {"left": (11, 13, 15), "right": (12, 14, 16)}      # shoulder, elbow, wrist
+MODELS = Path(__file__).parent / "models"
+JOINTS = {"left": (11, 13, 15), "right": (12, 14, 16)}      # pose: shoulder, elbow, wrist
+HAND_WRIST, INDEX, MIDDLE, PINKY = 0, 5, 9, 17              # hand: wrist and knuckles
 MIN_VISIBILITY = 0.6             # below this for any of the three joints = lost
+MAX_HAND_GAP = 0.15              # hand must be this close to the arm's wrist (x picture width)
 GREEN = (0, 220, 0)              # BGR
+ORANGE = (0, 160, 255)
 
 
-def make_landmarker():
-    # Read the file in Python: MediaPipe may not open \\wsl.localhost\ paths itself
-    return vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
-        base_options=BaseOptions(model_asset_buffer=MODEL.read_bytes()),
-        running_mode=vision.RunningMode.VIDEO))
+@dataclass
+class Arm:
+    points: list                 # shoulder, elbow, wrist in pixels
+    move: np.ndarray             # wrist from shoulder, cm: right, up, forward
+    knuckles: list | None = None # index and pinky knuckle in pixels, None = hand not seen
+    roll: float | None = None    # wrist rotation, degrees
 
 
-def find_arm(landmarker, frame, t_ms, side):
-    """Return [shoulder, elbow, wrist] as pixels, or None if the arm is lost."""
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), t_ms)
-    if not result.pose_landmarks:
+def make_landmarkers():
+    # Read the files in Python: MediaPipe may not open \\wsl.localhost\ paths itself
+    def base(name):
+        return BaseOptions(model_asset_buffer=(MODELS / name).read_bytes())
+    video = vision.RunningMode.VIDEO
+    pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+        base_options=base("pose_landmarker_full.task"), running_mode=video))
+    hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+        base_options=base("hand_landmarker.task"), running_mode=video, num_hands=2))
+    return pose, hands
+
+
+def xyz(p):
+    return np.array([p.x, p.y, p.z])
+
+
+def wrist_roll(hand, side):
+    """Rotation of the palm about the hand's own direction, degrees.
+
+    hand = MediaPipe 3D hand points (x right in the picture, y down, z away from camera).
+    Zero is palm down with the hand pointing at the camera. For any other direction that
+    zero is carried along by the shortest turn, so pointing somewhere else is not counted
+    as rotation. Only fails if the hand points straight away from the camera: None."""
+    along = xyz(hand[MIDDLE]) - xyz(hand[HAND_WRIST])
+    across = xyz(hand[INDEX]) - xyz(hand[PINKY])
+    if side == "left":
+        across = -across                             # mirrored hand, same zero
+    length = np.linalg.norm(along)
+    if length < 1e-6:
+        return None
+    along /= length
+    start, zero = np.array([0.0, 0.0, -1.0]), np.array([1.0, 0.0, 0.0])
+    axis, c = np.cross(start, along), start @ along
+    if 1 + c < 0.05:
+        return None
+    zero = zero + np.cross(axis, zero) + np.cross(axis, np.cross(axis, zero)) / (1 + c)
+    return float(np.degrees(np.arctan2(along @ np.cross(zero, across), zero @ across)))
+
+
+def find_arm(pose, hands, frame, t_ms, side):
+    """Return an Arm, or None if the arm is lost."""
+    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    body = pose.detect_for_video(image, t_ms)
+    if not body.pose_landmarks:
         return None
     h, w = frame.shape[:2]
-    points = [result.pose_landmarks[0][i] for i in JOINTS[side]]
-    for p in points:
+    joints = [body.pose_landmarks[0][i] for i in JOINTS[side]]
+    for p in joints:
         # MediaPipe also guesses joints outside the picture: don't trust those
         if p.visibility < MIN_VISIBILITY or not (0 <= p.x <= 1 and 0 <= p.y <= 1):
             return None
-    return [(int(p.x * w), int(p.y * h)) for p in points]
+
+    def pixel(p):
+        return int(p.x * w), int(p.y * h)
+
+    shoulder, _, wrist = [xyz(body.pose_world_landmarks[0][i]) for i in JOINTS[side]]
+    # you face the camera: your right is the picture's left, y points down, z away from it
+    arm = Arm([pixel(p) for p in joints], -100 * (wrist - shoulder))
+
+    # of the hands in view, take the one on the end of this arm
+    found = hands.detect_for_video(image, t_ms)
+    best = MAX_HAND_GAP * w
+    for flat, solid in zip(found.hand_landmarks, found.hand_world_landmarks):
+        gap = np.hypot(*np.subtract(pixel(flat[HAND_WRIST]), arm.points[2]))
+        if gap < best:
+            best = gap
+            arm.knuckles = [pixel(flat[INDEX]), pixel(flat[PINKY])]
+            arm.roll = wrist_roll(solid, side)
+    return arm
 
 
 def draw_arm(frame, arm):
-    for a, b in zip(arm, arm[1:]):
+    for a, b in zip(arm.points, arm.points[1:]):
         cv2.line(frame, a, b, GREEN, 4)
-    for p in arm:
+    for p in arm.points:
         cv2.circle(frame, p, 8, (255, 255, 255), -1)
         cv2.circle(frame, p, 8, GREEN, 2)
+    if arm.knuckles:                                 # big dot = index finger side
+        cv2.line(frame, *arm.knuckles, ORANGE, 4)
+        cv2.circle(frame, arm.knuckles[0], 8, ORANGE, -1)
 
 
 class Tracker(threading.Thread):
     """Reads one camera and tracks the arm until stop() is called.
-    self.latest = (picture, tracked, fps); self.error = message if it failed."""
+    self.latest = (picture, arm, fps); self.error = message if it failed."""
 
     def __init__(self, camera, side, previous=None):
         super().__init__(daemon=True)
@@ -81,28 +152,29 @@ class Tracker(threading.Thread):
         cap = None
         try:
             cap = open_camera(self.camera)
-            with make_landmarker() as landmarker:
-                self.loop(cap, landmarker)
+            pose, hands = make_landmarkers()
+            with pose, hands:
+                self.loop(cap, pose, hands)
         except Exception as e:                       # show it in the window
             self.error = str(e)
         finally:
             if cap is not None:
                 cap.release()
 
-    def loop(self, cap, landmarker):
+    def loop(self, cap, pose, hands):
         t_start = last = time.perf_counter()
         t_ms, fps = -1, 0.0
         while not self.stopping.is_set():
             frame = read_frame(cap)
             now = time.perf_counter()
             t_ms = max(t_ms + 1, int((now - t_start) * 1000))    # must always increase
-            arm = find_arm(landmarker, frame, t_ms, self.side)
+            arm = find_arm(pose, hands, frame, t_ms, self.side)
             if arm:
                 draw_arm(frame, arm)
             fps = 0.9 * fps + 0.1 / max(now - last, 1e-6)
             last = now
             # flip last: MediaPipe needs the real picture to tell left from right
-            self.latest = (cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB), arm is not None, fps)
+            self.latest = (cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB), arm, fps)
 
 
 class App:
@@ -121,6 +193,8 @@ class App:
         self.side.pack(side="left", padx=4)
         self.status = tk.Label(root, font=("Segoe UI", 14, "bold"), wraplength=620)
         self.status.pack(fill="x")
+        self.numbers = tk.Label(root, font=("Consolas", 12))
+        self.numbers.pack(fill="x")
         self.video = tk.Label(root)
         self.video.pack()
         self.camera.bind("<<ComboboxSelected>>", self.restart)
@@ -137,6 +211,7 @@ class App:
         if self.tracker is not None:
             self.tracker.stop()
         self.status.config(text="opening camera...", fg="gray")
+        self.numbers.config(text="")
         self.video.config(image="")
         self.tracker = Tracker(self.camera.current(), self.side.get(), self.tracker)
         self.tracker.start()
@@ -145,13 +220,21 @@ class App:
         latest = self.tracker.latest
         if self.tracker.error:
             self.status.config(text=self.tracker.error, fg="red")
+            self.numbers.config(text="")
             self.video.config(image="")
         elif latest is not None and latest is not self.shown:
-            picture, tracked, fps = self.shown = latest
+            picture, arm, fps = self.shown = latest
             self.photo = ImageTk.PhotoImage(Image.fromarray(picture))    # keep a reference or Tk drops it
             self.video.config(image=self.photo)
-            self.status.config(text=f"{'tracking' if tracked else 'LOST'}   {fps:.0f} fps",
-                               fg="green" if tracked else "red")
+            self.status.config(text=f"{'tracking' if arm else 'LOST'}   {fps:.0f} fps",
+                               fg="green" if arm else "red")
+            if arm:
+                right, up, forward = arm.move
+                roll = "  --" if arm.roll is None else f"{arm.roll:+4.0f}"
+                self.numbers.config(text=f"right {right:+4.0f}  up {up:+4.0f}  forward {forward:+4.0f} cm"
+                                         f"   rotation {roll} deg")
+            else:
+                self.numbers.config(text="")
         self.root.after(15, self.refresh)
 
     def close(self):
