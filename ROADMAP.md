@@ -19,6 +19,10 @@ Finish each one before starting the next.
   wrist rotation, smoothed and recorded to a file.
   - Done when: jitter with the arm held still has been measured and written down here,
     and left/right, up/down and forward/back have the correct signs.
+  - Measured 2026-12-26, arm held still for 16 s at 15 fps (`20261226-170829.csv`), typical
+    wobble raw -> smoothed: right 0.74 -> 0.59 cm, up 0.78 -> 0.56 cm, forward
+    1.09 -> 0.76 cm, rotation 1.31 -> 1.07 deg. Smoothing cuts the frame-to-frame shake by
+    about 60%; the rest is mostly slow drift of 1-2 cm and 4 deg.
 - [ ] **3. Move only the sphere.** Map wrist motion to robot coordinates and scale it to
   the robot's reach.
   - Done when: a box can be traced in the air and the sphere stays in the workspace.

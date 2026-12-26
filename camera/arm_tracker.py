@@ -1,20 +1,25 @@
-"""Milestone 1: track one arm with a webcam: movement and wrist rotation. No robot code.
+"""Milestones 1-2: track one arm with a webcam: movement and wrist rotation. No robot code.
 
     C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera/arm_tracker.py
 
 Pick the camera and which arm to follow from the dropdowns.
-Green = tracking. Red LOST = the arm is hidden or out of the picture.
+Green = tracking. Orange = arm found, waiting for a few good frames. Red LOST = the arm is
+hidden or out of the picture, and the numbers hold their last value.
 
-Under the status, all raw (not smoothed yet) and from your point of view:
+Record saves every frame, raw and smoothed, to camera/recordings/ (numbers only, no video).
+measure_wobble.py reads those files.
+
+Under the status, smoothed and from your point of view:
   right / up / forward   wrist position from the shoulder, cm (forward = towards the camera)
   rotation               0 = palm down, or palm to the camera if the hand points up;
-                         + = clockwise. "--" = hand not seen, the arm can still be tracked
+                         + = clockwise. Holds its last value while the hand is not seen
 
 The camera and MediaPipe run in their own thread, so a slow camera never freezes the
 window. Needs two model files in models/, from https://storage.googleapis.com/mediapipe-models/
   pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
   hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
 """
+import csv
 import threading
 import time
 import tkinter as tk
@@ -30,8 +35,10 @@ from PIL import Image, ImageTk
 from pygrabber.dshow_graph import FilterGraph
 
 from camera_check import open_camera, read_frame
+from smoothing import ArmSignal
 
 MODELS = Path(__file__).parent / "models"
+RECORDINGS = Path(__file__).parent / "recordings"
 JOINTS = {"left": (11, 13, 15), "right": (12, 14, 16)}      # pose: shoulder, elbow, wrist
 HAND_WRIST, INDEX, MIDDLE, PINKY = 0, 5, 9, 17              # hand: wrist and knuckles
 MIN_VISIBILITY = 0.6             # below this for any of the three joints = lost
@@ -130,14 +137,36 @@ def draw_arm(frame, arm):
         cv2.circle(frame, arm.knuckles[0], 8, ORANGE, -1)
 
 
+class Recording:
+    """One CSV file, one row per camera frame. Empty cell = not seen."""
+
+    def __init__(self):
+        RECORDINGS.mkdir(exist_ok=True)
+        self.path = RECORDINGS / time.strftime("%Y%m%d-%H%M%S.csv")
+        self.file = open(self.path, "w", newline="")
+        self.csv = csv.writer(self.file)
+        names = ["right", "up", "forward", "roll"]
+        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names])
+
+    def add(self, t, arm, signal):
+        raw = [*arm.move, np.nan if arm.roll is None else arm.roll] if arm else [np.nan] * 4
+        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in [*raw, *signal.move, signal.roll]]
+        self.csv.writerow([f"{t:.4f}", int(signal.tracked)] + cells)
+
+    def close(self):
+        self.file.close()
+
+
 class Tracker(threading.Thread):
     """Reads one camera and tracks the arm until stop() is called.
-    self.latest = (picture, arm, fps); self.error = message if it failed."""
+    self.latest = (picture, arm, tracked, numbers, fps); self.error = message if it failed.
+    Set self.record True/False to start/stop a recording: only this thread touches the file."""
 
     def __init__(self, camera, side, previous=None):
         super().__init__(daemon=True)
         self.camera, self.side, self.previous = camera, side, previous
         self.latest, self.error = None, None
+        self.record, self.recording = False, None
         self.stopping = threading.Event()
 
     def stop(self):
@@ -158,23 +187,34 @@ class Tracker(threading.Thread):
         except Exception as e:                       # show it in the window
             self.error = str(e)
         finally:
+            if self.recording:
+                self.recording.close()
             if cap is not None:
                 cap.release()
 
     def loop(self, cap, pose, hands):
         t_start = last = time.perf_counter()
-        t_ms, fps = -1, 0.0
+        t_ms, fps, signal = -1, 0.0, ArmSignal()
         while not self.stopping.is_set():
             frame = read_frame(cap)
             now = time.perf_counter()
             t_ms = max(t_ms + 1, int((now - t_start) * 1000))    # must always increase
             arm = find_arm(pose, hands, frame, t_ms, self.side)
+            signal.update(arm.move if arm else None, arm.roll if arm else None, now - t_start)
+            if self.record and not self.recording:
+                self.recording = Recording()
+            elif self.recording and not self.record:
+                self.recording.close()
+                self.recording = None
+            if self.recording:
+                self.recording.add(now - t_start, arm, signal)
             if arm:
                 draw_arm(frame, arm)
             fps = 0.9 * fps + 0.1 / max(now - last, 1e-6)
             last = now
             # flip last: MediaPipe needs the real picture to tell left from right
-            self.latest = (cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB), arm, fps)
+            self.latest = (cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB), arm, signal.tracked,
+                           (*signal.move, signal.roll), fps)
 
 
 class App:
@@ -191,6 +231,8 @@ class App:
         self.side = ttk.Combobox(bar, values=list(JOINTS), state="readonly", width=6)
         self.side.set("right")
         self.side.pack(side="left", padx=4)
+        self.button = ttk.Button(bar, text="Record", command=self.toggle_record)
+        self.button.pack(side="right")
         self.status = tk.Label(root, font=("Segoe UI", 14, "bold"), wraplength=620)
         self.status.pack(fill="x")
         self.numbers = tk.Label(root, font=("Consolas", 12))
@@ -206,15 +248,21 @@ class App:
             self.refresh()
         else:
             self.status.config(text="no cameras found", fg="red")
+            self.button.config(state="disabled")
 
     def restart(self, _event=None):
         if self.tracker is not None:
             self.tracker.stop()
         self.status.config(text="opening camera...", fg="gray")
+        self.button.config(text="Record")            # a new camera or arm ends the recording
         self.numbers.config(text="")
         self.video.config(image="")
         self.tracker = Tracker(self.camera.current(), self.side.get(), self.tracker)
         self.tracker.start()
+
+    def toggle_record(self):
+        self.tracker.record = not self.tracker.record
+        self.button.config(text="Stop" if self.tracker.record else "Record")
 
     def refresh(self):
         latest = self.tracker.latest
@@ -223,18 +271,15 @@ class App:
             self.numbers.config(text="")
             self.video.config(image="")
         elif latest is not None and latest is not self.shown:
-            picture, arm, fps = self.shown = latest
+            picture, arm, tracked, numbers, fps = self.shown = latest
             self.photo = ImageTk.PhotoImage(Image.fromarray(picture))    # keep a reference or Tk drops it
             self.video.config(image=self.photo)
-            self.status.config(text=f"{'tracking' if arm else 'LOST'}   {fps:.0f} fps",
-                               fg="green" if arm else "red")
-            if arm:
-                right, up, forward = arm.move
-                roll = "  --" if arm.roll is None else f"{arm.roll:+4.0f}"
-                self.numbers.config(text=f"right {right:+4.0f}  up {up:+4.0f}  forward {forward:+4.0f} cm"
-                                         f"   rotation {roll} deg")
-            else:
-                self.numbers.config(text="")
+            word, color = (("tracking", "green") if tracked else
+                           ("finding arm", "orange") if arm else ("LOST, holding", "red"))
+            self.status.config(text=f"{word}   {fps:.0f} fps", fg=color)
+            right, up, forward, roll = ["  --" if np.isnan(x) else f"{x:+4.0f}" for x in numbers]
+            self.numbers.config(text=f"right {right}  up {up}  forward {forward} cm   rotation {roll} deg",
+                                fg="black" if tracked else "gray")
         self.root.after(15, self.refresh)
 
     def close(self):
