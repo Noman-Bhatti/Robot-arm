@@ -23,6 +23,9 @@ has its own `requirements.txt`.
 | Preview a move to a point (reads the real arm, doesn't move it) | `python robot/so101_execute.py --target 0.25 0.10 0.15` |
 | Sim demo of safe and rejected targets | `python robot/ik_safe_demo.py` |
 | Track your arm on the webcam | `C:\Users\PC\robot-cam-venv\Scripts\python.exe camera/arm_tracker.py` |
+| Your wrist moves a sphere in the sim (arm stays still) | `python robot/so101_wrist.py`, plus the tracker or a recording |
+| Play back a recording to it | `python camera/play_recording.py camera/recordings/20261226-170734.csv` |
+| Measure tracking wobble | `C:\Users\PC\robot-cam-venv\Scripts\python.exe camera/measure_wobble.py` |
 | Test the robot's safety checks | `python -m pytest robot` |
 
 Camera scripts run in Windows Python, since WSL2 doesn't normally see webcams.

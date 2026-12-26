@@ -11,11 +11,11 @@ project replaces the mouse with a wrist, and reuses the IK, safety and motor cod
 
 Finish each one before starting the next.
 
-- [ ] **1. See the arm.** Webcam + MediaPipe Pose, with shoulder, elbow and wrist drawn
+- [x] **1. See the arm.** Webcam + MediaPipe Pose, with shoulder, elbow and wrist drawn
   on the video, plus wrist rotation from the MediaPipe hand model. No robot code.
   - Done when: it tracks steadily for 30 s, hiding the arm shows "lost", and turning the
     palm changes the rotation smoothly.
-- [ ] **2. Get a clean signal.** Wrist position minus shoulder position in 3D and
+- [x] **2. Get a clean signal.** Wrist position minus shoulder position in 3D and
   wrist rotation, smoothed and recorded to a file.
   - Done when: jitter with the arm held still has been measured and written down here,
     and left/right, up/down and forward/back have the correct signs.
@@ -48,6 +48,8 @@ Finish each one before starting the next.
 - **Wrist rotation drives the `wrist_roll` joint directly.** The IK only solves for
   position, so rotation is a separate input. To be added in milestone 4.
 - **Open/closed hand comes later.** Tracking movement and rotation comes first.
+- **The robot faces you, with two modes.** Mirror: it moves like your mirror image. Actual:
+  your right is its right.
 - **Losing tracking means "hold still".** The teleop loop currently treats a silent
   viewer as "finished, go home", so the camera needs a separate tracking-lost state.
 - **Run the camera code in Windows Python.** WSL2 doesn't normally see webcams.
@@ -57,6 +59,7 @@ Finish each one before starting the next.
 - **Depth is noisy.** MediaPipe estimates it from a single camera, so forward/back will be
   much worse than the other directions. Milestone 6 fixes depth for this reason. If it is
   still too noisy in milestone 7, use a depth camera or a second camera.
+  Being tested: distance from how big the hand looks, instead of the body model's guess.
 - **Constant replanning.** The teleop loop replans whenever the target moves more than
   0.1 mm, and a hand never stops moving. It may not fit in 20 ms; check in milestone 4.
 - **Lag.** The default limit is 20 deg/s, so the robot will trail a normal arm movement.

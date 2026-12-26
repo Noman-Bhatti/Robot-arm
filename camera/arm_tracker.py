@@ -6,6 +6,14 @@ Pick the camera and which arm to follow from the dropdowns.
 Green = tracking. Orange = arm found, waiting for a few good frames. Red LOST = the arm is
 hidden or out of the picture, and the numbers hold their last value.
 
+Hold SPACE (with this window selected) to move the robot program's target, see
+robot/so101_wrist.py. Release it to freeze the target while you reposition your arm.
+
+Mode: mirror = the robot moves like your mirror image, actual = your right is its right.
+
+Under the numbers is a depth test: "from body" is the forward value in use, "from hand size"
+is a second way to measure it, only shown and recorded for now.
+
 Record saves every frame, raw and smoothed, to camera/recordings/ (numbers only, no video).
 measure_wobble.py reads those files.
 
@@ -36,6 +44,7 @@ from pygrabber.dshow_graph import FilterGraph
 
 from camera_check import open_camera, read_frame
 from smoothing import ArmSignal
+from wrist_link import WristSender
 
 MODELS = Path(__file__).parent / "models"
 RECORDINGS = Path(__file__).parent / "recordings"
@@ -43,6 +52,8 @@ JOINTS = {"left": (11, 13, 15), "right": (12, 14, 16)}      # pose: shoulder, el
 HAND_WRIST, INDEX, MIDDLE, PINKY = 0, 5, 9, 17              # hand: wrist and knuckles
 MIN_VISIBILITY = 0.6             # below this for any of the three joints = lost
 MAX_HAND_GAP = 0.15              # hand must be this close to the arm's wrist (x picture width)
+FOCAL = 600                      # camera focal length in pixels at 640 wide: a guess, so
+                                 # hand distances may all be off by the same factor
 GREEN = (0, 220, 0)              # BGR
 ORANGE = (0, 160, 255)
 
@@ -53,6 +64,7 @@ class Arm:
     move: np.ndarray             # wrist from shoulder, cm: right, up, forward
     knuckles: list | None = None # index and pinky knuckle in pixels, None = hand not seen
     roll: float | None = None    # wrist rotation, degrees
+    hand_distance: float = np.nan    # camera to hand, cm, from how big the hand looks
 
 
 def make_landmarkers():
@@ -94,6 +106,17 @@ def wrist_roll(hand, side):
     return float(np.degrees(np.arctan2(along @ np.cross(zero, across), zero @ across)))
 
 
+def hand_distance(flat, solid, w, h):
+    """Camera to hand in cm: the further away, the smaller the hand looks.
+    Compares the hand's 3D shape (metres) with the same points in the picture (pixels), so
+    a tilted hand is not mistaken for a distant one."""
+    real = np.array([[p.x, p.y] for p in solid])
+    seen = np.array([[p.x * w, p.y * h] for p in flat])
+    real, seen = real - real.mean(axis=0), seen - seen.mean(axis=0)
+    pixels_per_metre = (real * seen).sum() / max((real ** 2).sum(), 1e-9)
+    return 100 * FOCAL / pixels_per_metre if pixels_per_metre > 1 else np.nan
+
+
 def find_arm(pose, hands, frame, t_ms, side):
     """Return an Arm, or None if the arm is lost."""
     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
@@ -123,6 +146,7 @@ def find_arm(pose, hands, frame, t_ms, side):
             best = gap
             arm.knuckles = [pixel(flat[INDEX]), pixel(flat[PINKY])]
             arm.roll = wrist_roll(solid, side)
+            arm.hand_distance = hand_distance(flat, solid, w, h)
     return arm
 
 
@@ -146,11 +170,13 @@ class Recording:
         self.file = open(self.path, "w", newline="")
         self.csv = csv.writer(self.file)
         names = ["right", "up", "forward", "roll"]
-        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names])
+        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names]
+                          + ["raw_hand_distance"])
 
     def add(self, t, arm, signal):
         raw = [*arm.move, np.nan if arm.roll is None else arm.roll] if arm else [np.nan] * 4
-        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in [*raw, *signal.move, signal.roll]]
+        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in
+                 [*raw, *signal.move, signal.roll, arm.hand_distance if arm else np.nan]]
         self.csv.writerow([f"{t:.4f}", int(signal.tracked)] + cells)
 
     def close(self):
@@ -162,11 +188,13 @@ class Tracker(threading.Thread):
     self.latest = (picture, arm, tracked, numbers, fps); self.error = message if it failed.
     Set self.record True/False to start/stop a recording: only this thread touches the file."""
 
-    def __init__(self, camera, side, previous=None):
+    def __init__(self, camera, side, mirror, previous=None):
         super().__init__(daemon=True)
         self.camera, self.side, self.previous = camera, side, previous
         self.latest, self.error = None, None
         self.record, self.recording = False, None
+        self.follow = False                          # clutch: True while space is held
+        self.mirror = mirror
         self.stopping = threading.Event()
 
     def stop(self):
@@ -194,13 +222,14 @@ class Tracker(threading.Thread):
 
     def loop(self, cap, pose, hands):
         t_start = last = time.perf_counter()
-        t_ms, fps, signal = -1, 0.0, ArmSignal()
+        t_ms, fps, signal, sender = -1, 0.0, ArmSignal(), WristSender()
         while not self.stopping.is_set():
             frame = read_frame(cap)
             now = time.perf_counter()
             t_ms = max(t_ms + 1, int((now - t_start) * 1000))    # must always increase
             arm = find_arm(pose, hands, frame, t_ms, self.side)
             signal.update(arm.move if arm else None, arm.roll if arm else None, now - t_start)
+            sender.send(signal.move, signal.roll, signal.tracked, self.follow, self.mirror)
             if self.record and not self.recording:
                 self.recording = Recording()
             elif self.recording and not self.record:
@@ -225,22 +254,32 @@ class App:
         bar.pack(fill="x")
         self.names = FilterGraph().get_input_devices()       # same order as OpenCV's numbers
         ttk.Label(bar, text="Camera").pack(side="left")
-        self.camera = ttk.Combobox(bar, values=self.names, state="readonly", width=32)
+        self.camera = ttk.Combobox(bar, values=self.names, state="readonly", width=24)
         self.camera.pack(side="left", padx=(4, 16))
         ttk.Label(bar, text="Arm").pack(side="left")
         self.side = ttk.Combobox(bar, values=list(JOINTS), state="readonly", width=6)
         self.side.set("right")
         self.side.pack(side="left", padx=4)
-        self.button = ttk.Button(bar, text="Record", command=self.toggle_record)
+        ttk.Label(bar, text="Mode").pack(side="left", padx=(12, 0))
+        self.mode = ttk.Combobox(bar, values=["mirror", "actual"], state="readonly", width=7)
+        self.mode.set("mirror")
+        self.mode.pack(side="left", padx=4)
+        self.button = ttk.Button(bar, text="Record", command=self.toggle_record, takefocus=False)
         self.button.pack(side="right")
         self.status = tk.Label(root, font=("Segoe UI", 14, "bold"), wraplength=620)
         self.status.pack(fill="x")
         self.numbers = tk.Label(root, font=("Consolas", 12))
         self.numbers.pack(fill="x")
+        self.depth = tk.Label(root, font=("Consolas", 10), fg="gray")
+        self.depth.pack(fill="x")
         self.video = tk.Label(root)
         self.video.pack()
         self.camera.bind("<<ComboboxSelected>>", self.restart)
         self.side.bind("<<ComboboxSelected>>", self.restart)
+        self.mode.bind("<<ComboboxSelected>>", self.change_mode)
+        root.bind("<KeyPress-space>", lambda e: self.clutch(True))
+        root.bind("<KeyRelease-space>", lambda e: self.clutch(False))
+        root.bind("<FocusOut>", lambda e: self.clutch(False))    # we would miss the key release
         root.protocol("WM_DELETE_WINDOW", self.close)
         if self.names:
             self.camera.current(0)
@@ -257,8 +296,19 @@ class App:
         self.button.config(text="Record")            # a new camera or arm ends the recording
         self.numbers.config(text="")
         self.video.config(image="")
-        self.tracker = Tracker(self.camera.current(), self.side.get(), self.tracker)
+        self.tracker = Tracker(self.camera.current(), self.side.get(),
+                               self.mode.get() == "mirror", self.tracker)
         self.tracker.start()
+        self.root.focus_set()                        # so space doesn't go to the dropdown
+
+    def change_mode(self, _event=None):
+        if self.tracker is not None:
+            self.tracker.mirror = self.mode.get() == "mirror"
+        self.root.focus_set()
+
+    def clutch(self, held):
+        if self.tracker is not None:
+            self.tracker.follow = held
 
     def toggle_record(self):
         self.tracker.record = not self.tracker.record
@@ -276,10 +326,14 @@ class App:
             self.video.config(image=self.photo)
             word, color = (("tracking", "green") if tracked else
                            ("finding arm", "orange") if arm else ("LOST, holding", "red"))
-            self.status.config(text=f"{word}   {fps:.0f} fps", fg=color)
+            self.status.config(text=f"{word}   {fps:.0f} fps   "
+                                    f"{'MOVING ROBOT TARGET' if self.tracker.follow else 'hold space to move'}", fg=color)
             right, up, forward, roll = ["  --" if np.isnan(x) else f"{x:+4.0f}" for x in numbers]
             self.numbers.config(text=f"right {right}  up {up}  forward {forward} cm   rotation {roll} deg",
                                 fg="black" if tracked else "gray")
+            if arm:
+                self.depth.config(text=f"depth test:  forward from body {arm.move[2]:+4.0f} cm   "
+                                       f"from hand size {-arm.hand_distance:+5.0f} cm")
         self.root.after(15, self.refresh)
 
     def close(self):
