@@ -24,7 +24,9 @@ has its own `requirements.txt`.
 | Sim demo of safe and rejected targets | `python robot/ik_safe_demo.py` |
 | Track your arm on the webcam | `C:\Users\PC\robot-cam-venv\Scripts\python.exe camera/arm_tracker.py` |
 | Your wrist moves a sphere in the sim (arm stays still) | `python robot/so101_wrist.py`, plus the tracker or a recording |
-| Play back a recording to it | `python camera/play_recording.py camera/recordings/20261226-170734.csv` |
+| **The sim arm follows your wrist** | `python robot/so101_follow.py`, plus the tracker or a recording |
+| Measure how well it follows a recording | `python robot/so101_follow.py --report camera/recordings/20261226-180947.csv` |
+| Play back a recording to either one | `python camera/play_recording.py camera/recordings/20261226-180947.csv` |
 | Measure tracking wobble | `C:\Users\PC\robot-cam-venv\Scripts\python.exe camera/measure_wobble.py` |
 | Test the robot's safety checks | `python -m pytest robot` |
 
