@@ -4,7 +4,7 @@ Move each joint of the real arm by hand, one at a time, and check that the sim
 joint moves the same way by the same amount. If a joint goes the wrong way,
 flip its SIGN in so101_real.py; if it is consistently off, set its OFFSET.
 
-Run:  python so101_mirror.py      (close the viewer window to stop)
+Run:  python robot/so101_mirror.py      (close the viewer window to stop)
 """
 import time
 

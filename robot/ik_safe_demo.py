@@ -1,8 +1,8 @@
 """Safe IK demo in MuJoCo: REST -> each target -> REST, with every move planned,
 checked and run through the physics servos. Unsafe targets are rejected and skipped.
 
-Run:  python ik_safe_demo.py              (opens the viewer)
-      python ik_safe_demo.py --no-viewer  (report only)
+Run:  python robot/ik_safe_demo.py              (opens the viewer)
+      python robot/ik_safe_demo.py --no-viewer  (report only)
 """
 import argparse
 import time

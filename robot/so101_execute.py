@@ -2,9 +2,9 @@
 
 Sequence:  real rest pose -> READY -> [target -> READY] -> back to the rest pose -> torque off
 
-    python so101_execute.py                              dry run: plan + preview in viewer, arm untouched
-    python so101_execute.py --target 0.25 0.10 0.15      dry run including an IK target
-    python so101_execute.py --target 0.25 0.10 0.15 --execute     actually move (asks to confirm)
+    python robot/so101_execute.py                              dry run: plan + preview in viewer, arm untouched
+    python robot/so101_execute.py --target 0.25 0.10 0.15      dry run including an IK target
+    python robot/so101_execute.py --target 0.25 0.10 0.15 --execute     actually move (asks to confirm)
 
 Safety:
   * every move is planned and checked by so101_ik (limits, clearance, table, torque)

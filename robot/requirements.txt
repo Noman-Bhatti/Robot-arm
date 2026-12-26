@@ -1,0 +1,5 @@
+# Robot side: sim, IK and the real arm.
+numpy
+mujoco
+lerobot[feetech]      # only needed for the real arm
+pytest

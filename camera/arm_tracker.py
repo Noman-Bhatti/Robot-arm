@@ -1,6 +1,6 @@
 """Milestone 1: pick a camera, see your shoulder, elbow and wrist tracked. No robot code.
 
-    C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe arm_tracker.py
+    C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera/arm_tracker.py
 
 Pick the camera and which arm to follow from the dropdowns.
 Green = tracking. Red LOST = the arm is hidden or out of the picture.

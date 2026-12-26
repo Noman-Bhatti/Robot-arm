@@ -2,8 +2,8 @@
 
 Run it with the camera environment, in Windows (WSL2 can't normally see webcams):
 
-    C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera_check.py               live window, q to quit
-    C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera_check.py --no-window   just print the numbers
+    C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera/camera_check.py               live window, q to quit
+    C:\\Users\\PC\\robot-cam-venv\\Scripts\\python.exe camera/camera_check.py --no-window   just print the numbers
     ... --camera 1                                                                   try another camera
 
 Virtual cameras (NVIDIA Broadcast, Elgato) have numbers too, and can show a still

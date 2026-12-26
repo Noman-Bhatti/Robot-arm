@@ -1,0 +1,5 @@
+numpy
+pybullet
+pytest
+mujoco
+imageio[ffmpeg]

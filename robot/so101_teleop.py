@@ -11,10 +11,10 @@ and is sent to the real arm. Position only: the solver picks the wrist pitch.
 In the viewer: double-click the sphere, then Ctrl + right-drag it (Shift = horizontal).
 Green = the arm is going there. Red = rejected: the arm stays at the last good target.
 
-    python so101_teleop.py              sim only, arm untouched
-    python so101_teleop.py --execute    real arm follows (asks to confirm)
+    python robot/so101_teleop.py              sim only, arm untouched
+    python robot/so101_teleop.py --execute    real arm follows (asks to confirm)
 
-    python so101_teleop.py --release    torque off only (if it was ever left on)
+    python robot/so101_teleop.py --release    torque off only (if it was ever left on)
 
 Real arm: rest -> READY -> follow the sphere -> (close viewer) -> READY -> rest -> torque off.
 The viewer runs in a separate process: if it is closed, crashes or freezes, the arm

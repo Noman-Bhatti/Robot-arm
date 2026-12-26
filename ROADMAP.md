@@ -3,7 +3,7 @@
 **Goal:** a webcam watches a person's arm (MediaPipe Pose) and the robot's gripper
 follows their wrist, first in MuJoCo, then on the real arm.
 
-**Approach:** `so101_teleop.py` already makes the sim and real arm follow a moving 3D
+**Approach:** `robot/so101_teleop.py` already makes the sim and real arm follow a moving 3D
 point, with safety checks. Today that point is a sphere dragged with the mouse. This
 project replaces the mouse with a wrist, and reuses the IK, safety and motor code.
 
@@ -54,4 +54,4 @@ Finish each one before starting the next.
 - **Lag.** The default limit is 20 deg/s, so the robot will trail a normal arm movement.
   Move slowly, and only raise the limit once milestone 6 is solid.
 - **Gripper.** The current code never powers the gripper motor, so milestone 7 needs new,
-  guarded gripper commands in `so101_real.py`.
+  guarded gripper commands in `robot/so101_real.py`.

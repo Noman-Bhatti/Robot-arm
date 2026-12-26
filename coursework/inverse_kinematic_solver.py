@@ -1,5 +1,5 @@
 """Task 3: SO-101 arm (MuJoCo Menagerie) - kinematic chain, FK, IK to a target, singularities, video.
-Run:  python submission/task3.py
+Run:  python coursework/inverse_kinematic_solver.py
 """
 from pathlib import Path
 import mujoco
@@ -8,7 +8,7 @@ import imageio.v2 as imageio
 
 # Load the robot (scene = Menagerie SO-101 + a red target ball)
 HERE = Path(__file__).parent
-model = mujoco.MjModel.from_xml_path(str(HERE / "robotstudio_so101/task3_scene.xml"))
+model = mujoco.MjModel.from_xml_path(str(HERE.parent / "robot/robotstudio_so101/task3_scene.xml"))
 data = mujoco.MjData(model)
 EE = model.site("gripperframe").id      # gripper tip
 ARM = 5                                 # arm joints (6th is the gripper)
