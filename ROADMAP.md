@@ -56,10 +56,12 @@ Finish each one before starting the next.
 
 ## Known risks
 
-- **Depth is noisy.** MediaPipe estimates it from a single camera, so forward/back will be
-  much worse than the other directions. Milestone 6 fixes depth for this reason. If it is
-  still too noisy in milestone 7, use a depth camera or a second camera.
-  Being tested: distance from how big the hand looks, instead of the body model's guess.
+- **Depth needs the hand in view.** It comes from how big the hand looks, not from the body
+  model. Measured on three 20 cm reaches (`20261226-175130.csv`): body model +4.1 cm on
+  average with 3-4 cm wobble, hand size +19.6 cm with 0.3-0.6 cm wobble. Moving 20 cm
+  sideways still shows about 6 cm of depth change. Distance is from the camera, not the
+  shoulder, so leaning forward counts as reaching.
+- **Webcam only.** Decided: no phone, markers or depth camera.
 - **Constant replanning.** The teleop loop replans whenever the target moves more than
   0.1 mm, and a hand never stops moving. It may not fit in 20 ms; check in milestone 4.
 - **Lag.** The default limit is 20 deg/s, so the robot will trail a normal arm movement.

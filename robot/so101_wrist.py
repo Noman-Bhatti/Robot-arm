@@ -33,6 +33,7 @@ SCALE = 0.5                      # robot movement / your movement
 DEADBAND = 0.005                 # m, ignore smaller sphere movements (tracking drift)
 BOX_LO = np.array([0.20, -0.15, 0.08])       # m, safe area: x forward, y left, z up
 BOX_HI = np.array([0.30, 0.15, 0.28])
+ROLL_LIMIT = 150                 # deg, the wrist_roll joint turns about -157..163
 CENTER = (BOX_LO + BOX_HI) / 2
 TO_ROBOT = np.array([[0, 0, 1],              # x = your forward
                      [-1, 0, 0],             # y = minus your right
@@ -51,12 +52,12 @@ class WristMap:
     def __init__(self):
         self.target, self.roll = CENTER.copy(), 0.0
         self.start = None                            # (wrist, target) when following began
-        self.last_roll = None
+        self.start_roll = None                       # (hand roll, self.roll) when following began
         self.mirror = False
 
     def update(self, move, roll, following, mirror=False):
         if not following or mirror != self.mirror:   # a new mode also starts from here
-            self.start = self.last_roll = None
+            self.start = self.start_roll = None
             self.mirror = mirror
         if not following:
             return
@@ -73,9 +74,10 @@ class WristMap:
             self.target = self.target + step * (1 - DEADBAND / size)
 
         if np.isfinite(roll):                        # NaN = hand not seen yet
-            if self.last_roll is not None:           # +180 -> -180 is the same angle, not a full turn
-                self.roll += (roll - self.last_roll + 180) % 360 - 180
-            self.last_roll = roll
+            if self.start_roll is None:
+                self.start_roll = (roll, self.roll)
+            hand0, roll0 = self.start_roll
+            self.roll = float(np.clip(roll0 + roll - hand0, -ROLL_LIMIT, ROLL_LIMIT))
 
 
 class WristReceiver:

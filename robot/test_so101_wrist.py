@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from so101_ik import READY, SO101
-from so101_wrist import BOX_HI, BOX_LO, CENTER, DEADBAND, SCALE, WristMap
+from so101_wrist import BOX_HI, BOX_LO, CENTER, DEADBAND, ROLL_LIMIT, SCALE, WristMap
 
 RECORDINGS = sorted((Path(__file__).parent.parent / "camera/recordings").glob("*.csv"))
 
@@ -66,11 +66,12 @@ def test_small_drift_is_ignored():
     assert w.target == pytest.approx(CENTER)
 
 
-def test_rotation_past_180_does_not_spin_round():
+def test_wild_rotation_readings_do_not_add_up():
     w = WristMap()
-    for roll in (170, 179, -179, -170):
+    for roll in [0, 200, 90, -120] * 20 + [0]:
         w.update([0, 0, 0], roll, True)
-    assert w.roll == pytest.approx(20)
+        assert abs(w.roll) <= ROLL_LIMIT
+    assert w.roll == pytest.approx(0)                # hand is back where it began, so is the robot
 
 
 @pytest.mark.parametrize("path", RECORDINGS, ids=lambda p: p.name)

@@ -11,14 +11,13 @@ robot/so101_wrist.py. Release it to freeze the target while you reposition your 
 
 Mode: mirror = the robot moves like your mirror image, actual = your right is its right.
 
-Under the numbers is a depth test: "from body" is the forward value in use, "from hand size"
-is a second way to measure it, only shown and recorded for now.
-
 Record saves every frame, raw and smoothed, to camera/recordings/ (numbers only, no video).
 measure_wobble.py reads those files.
 
 Under the status, smoothed and from your point of view:
-  right / up / forward   wrist position from the shoulder, cm (forward = towards the camera)
+  right / up             wrist position from the shoulder, cm
+  distance               camera to hand, cm, from how big the hand looks. The body model's
+                         own depth was far worse: 20 cm reaches measured -4 to +10 cm
   rotation               0 = palm down, or palm to the camera if the hand points up;
                          + = clockwise. Holds its last value while the hand is not seen
 
@@ -52,8 +51,9 @@ JOINTS = {"left": (11, 13, 15), "right": (12, 14, 16)}      # pose: shoulder, el
 HAND_WRIST, INDEX, MIDDLE, PINKY = 0, 5, 9, 17              # hand: wrist and knuckles
 MIN_VISIBILITY = 0.6             # below this for any of the three joints = lost
 MAX_HAND_GAP = 0.15              # hand must be this close to the arm's wrist (x picture width)
-FOCAL = 600                      # camera focal length in pixels at 640 wide: a guess, so
-                                 # hand distances may all be off by the same factor
+# Calibration, from 20 cm reaches (recording 20261226-175130)
+FOCAL = 600                      # camera focal length in pixels at 640 wide: gave 19.6 cm
+SIDE_SCALE = 20 / 16.2           # the body model measured 16.2 cm (sideways; up assumed the same)
 GREEN = (0, 220, 0)              # BGR
 ORANGE = (0, 160, 255)
 
@@ -61,10 +61,10 @@ ORANGE = (0, 160, 255)
 @dataclass
 class Arm:
     points: list                 # shoulder, elbow, wrist in pixels
-    move: np.ndarray             # wrist from shoulder, cm: right, up, forward
+    move: np.ndarray             # cm: right, up (from the shoulder), forward (minus the distance
+                                 # to the camera, NaN = hand not seen)
     knuckles: list | None = None # index and pinky knuckle in pixels, None = hand not seen
     roll: float | None = None    # wrist rotation, degrees
-    hand_distance: float = np.nan    # camera to hand, cm, from how big the hand looks
 
 
 def make_landmarkers():
@@ -89,7 +89,8 @@ def wrist_roll(hand, side):
     hand = MediaPipe 3D hand points (x right in the picture, y down, z away from camera).
     Zero is palm down with the hand pointing at the camera. For any other direction that
     zero is carried along by the shortest turn, so pointing somewhere else is not counted
-    as rotation. Only fails if the hand points straight away from the camera: None."""
+    as rotation. Range -130..230 (right) or -230..130 (left): the jump from one end to the
+    other is where an arm can't turn to, so palm up is a steady 180 and never flips to -180. Only fails if the hand points straight away from the camera: None."""
     along = xyz(hand[MIDDLE]) - xyz(hand[HAND_WRIST])
     across = xyz(hand[INDEX]) - xyz(hand[PINKY])
     if side == "left":
@@ -103,7 +104,9 @@ def wrist_roll(hand, side):
     if 1 + c < 0.05:
         return None
     zero = zero + np.cross(axis, zero) + np.cross(axis, np.cross(axis, zero)) / (1 + c)
-    return float(np.degrees(np.arctan2(along @ np.cross(zero, across), zero @ across)))
+    roll = np.degrees(np.arctan2(along @ np.cross(zero, across), zero @ across))
+    lowest = -130 if side == "right" else -230
+    return float((roll - lowest) % 360 + lowest)
 
 
 def hand_distance(flat, solid, w, h):
@@ -134,8 +137,9 @@ def find_arm(pose, hands, frame, t_ms, side):
         return int(p.x * w), int(p.y * h)
 
     shoulder, _, wrist = [xyz(body.pose_world_landmarks[0][i]) for i in JOINTS[side]]
-    # you face the camera: your right is the picture's left, y points down, z away from it
-    arm = Arm([pixel(p) for p in joints], -100 * (wrist - shoulder))
+    # you face the camera: your right is the picture's left, and y points down
+    arm = Arm([pixel(p) for p in joints], -100 * SIDE_SCALE * (wrist - shoulder))
+    arm.move[2] = np.nan
 
     # of the hands in view, take the one on the end of this arm
     found = hands.detect_for_video(image, t_ms)
@@ -146,7 +150,7 @@ def find_arm(pose, hands, frame, t_ms, side):
             best = gap
             arm.knuckles = [pixel(flat[INDEX]), pixel(flat[PINKY])]
             arm.roll = wrist_roll(solid, side)
-            arm.hand_distance = hand_distance(flat, solid, w, h)
+            arm.move[2] = -hand_distance(flat, solid, w, h)
     return arm
 
 
@@ -170,13 +174,11 @@ class Recording:
         self.file = open(self.path, "w", newline="")
         self.csv = csv.writer(self.file)
         names = ["right", "up", "forward", "roll"]
-        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names]
-                          + ["raw_hand_distance"])
+        self.csv.writerow(["t", "tracked"] + ["raw_" + n for n in names] + ["smooth_" + n for n in names])
 
     def add(self, t, arm, signal):
         raw = [*arm.move, np.nan if arm.roll is None else arm.roll] if arm else [np.nan] * 4
-        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in
-                 [*raw, *signal.move, signal.roll, arm.hand_distance if arm else np.nan]]
+        cells = ["" if np.isnan(x) else f"{x:.3f}" for x in [*raw, *signal.move, signal.roll]]
         self.csv.writerow([f"{t:.4f}", int(signal.tracked)] + cells)
 
     def close(self):
@@ -270,8 +272,6 @@ class App:
         self.status.pack(fill="x")
         self.numbers = tk.Label(root, font=("Consolas", 12))
         self.numbers.pack(fill="x")
-        self.depth = tk.Label(root, font=("Consolas", 10), fg="gray")
-        self.depth.pack(fill="x")
         self.video = tk.Label(root)
         self.video.pack()
         self.camera.bind("<<ComboboxSelected>>", self.restart)
@@ -328,12 +328,10 @@ class App:
                            ("finding arm", "orange") if arm else ("LOST, holding", "red"))
             self.status.config(text=f"{word}   {fps:.0f} fps   "
                                     f"{'MOVING ROBOT TARGET' if self.tracker.follow else 'hold space to move'}", fg=color)
-            right, up, forward, roll = ["  --" if np.isnan(x) else f"{x:+4.0f}" for x in numbers]
-            self.numbers.config(text=f"right {right}  up {up}  forward {forward} cm   rotation {roll} deg",
+            right, up, forward, roll = numbers
+            right, up, distance, roll = ["  --" if np.isnan(x) else f"{x:+4.0f}" for x in (right, up, -forward, roll)]
+            self.numbers.config(text=f"right {right}  up {up}  distance {distance} cm   rotation {roll} deg",
                                 fg="black" if tracked else "gray")
-            if arm:
-                self.depth.config(text=f"depth test:  forward from body {arm.move[2]:+4.0f} cm   "
-                                       f"from hand size {-arm.hand_distance:+5.0f} cm")
         self.root.after(15, self.refresh)
 
     def close(self):
