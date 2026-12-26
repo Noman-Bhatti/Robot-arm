@@ -33,8 +33,16 @@ Finish each one before starting the next.
   - Measured on `20261226-180947.csv` (30 fps, 75 s): no unsafe poses, under 1 ms per step.
     Typical gap from gripper to sphere 0.4 cm at 20 deg/s (worst 10%: 2.9 cm), 0.1 cm at
     40 deg/s (0.8 cm).
-- [ ] **5. Sim arm follows live.**
+- [x] **5. Sim arm follows live.**
   - Done when: it runs for 2 minutes, and holds still when tracking drops.
+- [ ] **5b. Fix the self-collision check** in `robot/so101_ik.py`, before the real arm follows.
+  - The 15 mm clearance is sometimes missed: 4 of 400 random poses got through, the closest
+    at 5.7 mm. Measure the gaps directly (`mj_geomDistance`) instead of relying on contacts.
+  - The fixed base has no collision shape, so hitting it is never noticed.
+  - `test_check_pose_flags_self_collision` fails: the pose is rejected, but for
+    shoulder <-> gripper instead of shoulder <-> wrist (really 9.6 mm, not reported).
+  - Following inside the safe box is not affected: smallest gap 24 mm in 500 poses.
+  - Done when: all tests pass, with new ones for both problems.
 - [ ] **6. Real arm, left/right and up/down only.** Slow, with depth fixed.
   - Done when: it follows smoothly and returns to rest safely.
 - [ ] **7. Real arm in full 3D,** then open/closed hand = open/closed claw.
