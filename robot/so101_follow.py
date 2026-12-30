@@ -1,29 +1,38 @@
-"""Milestones 4-5: the SIM arm follows your wrist, position and rotation. No real arm here.
+"""Milestones 4-6: the arm follows your wrist. SIM only, unless you add --execute.
 
-    python robot/so101_follow.py                      live: then start the tracker, or play a recording
+    python robot/so101_follow.py                      sim: then start the tracker, or play a recording
     python robot/so101_follow.py --speed 60           faster arm (max joint speed, deg/s)
+    python robot/so101_follow.py --flat               only left/right and up/down, no wrist rotation
+    python robot/so101_follow.py --execute            THE REAL ARM MOVES too (asks first, always --flat)
     python robot/so101_follow.py --report camera/recordings/20261226-180947.csv
                                                       no window: how well does it follow a recording?
 
 Every 20 ms the arm takes one small step towards the sphere. If it can't reach the sphere it
 goes as close as it can. Every step goes through SO101.check_pose() first: an unsafe step is
-never taken, the arm waits instead.
+never taken, the arm waits instead. Release space, or lose the hand, and it stops right there.
+
+Real arm: rest -> READY -> middle of the zone -> follow -> (close the viewer) -> middle ->
+READY -> rest -> torque off. The viewer is a separate process: if it is closed, crashes or
+freezes, the arm still goes home. Ctrl+C or any error: the arm stops and holds, then you
+support it and release. The gripper is never powered.
 """
 import argparse
 import csv
+import multiprocessing as mp
 import time
 
 import mujoco
 import mujoco.viewer
 import numpy as np
 
-from so101_ik import N, READY, SO101, Limits, Plan
-from so101_wrist import CENTER, GRAY, GREEN, WristMap, WristReceiver, draw_extras
+from so101_ik import ARM_JOINTS, N, READY, SO101, Limits, Plan
+from so101_wrist import CENTER, GRAY, GREEN, WristMap, WristReceiver, clamp, draw_extras
 
 ROLL = N - 1                     # wrist_roll is the last arm joint: it follows your palm directly
 # The arm shape it starts from and prefers: gripper level, tilted a little down. With the
 # gripper tilted up instead, the arm folds up and gets stuck on low, close targets.
 SHAPE = np.radians([0.0, -40.0, 38.0, 18.0, 0.0])
+MAX_REAL_SPEED = 40.0            # deg/s, --execute refuses more than this
 SPEED = 20.0                     # deg/s, same default as the real arm in so101_teleop.py
 
 
@@ -72,6 +81,21 @@ class Follower:
         return self.q
 
 
+def advance(follower, wrist, following):
+    """One tick: a step towards the sphere, or stand still and bring the sphere back to the
+    gripper, so the arm neither keeps going after a release nor jumps when you start again."""
+    if following:
+        return follower.step(wrist.target, wrist.roll)
+    wrist.target = clamp(follower.arm.fk(follower.q))
+    wrist.roll = float(np.degrees(follower.q[ROLL] - follower.home[ROLL]))
+    return follower.q
+
+
+def flatten(move, roll):
+    """--flat: leave out forward/back and wrist rotation."""
+    return [move[0], move[1], 0.0], float("nan")
+
+
 def make_arm(speed):
     return SO101(limits=Limits(max_vel=np.radians(speed), max_acc=np.radians(2 * speed)))
 
@@ -85,15 +109,16 @@ def follow_recording(arm, path, mirror=False):
     row_t -= row_t[0]
     wrist, follower = WristMap(), Follower(arm)
     times = np.arange(0, row_t[-1], arm.lim.dt)
-    targets, poses, blocked, ms, k = [], [], [], [], 0
+    targets, poses, blocked, ms, k, following = [], [], [], [], 0, False
     for t in times:
         while k < len(rows) and row_t[k] <= t:
             r = rows[k]
             move = [float(r["smooth_" + n] or "nan") for n in ("right", "up", "forward")]
-            wrist.update(move, float(r["smooth_roll"] or "nan"), r["tracked"] == "1", mirror)
+            following = r["tracked"] == "1"
+            wrist.update(move, float(r["smooth_roll"] or "nan"), following, mirror)
             k += 1
         t0 = time.perf_counter()
-        poses.append(follower.step(wrist.target, wrist.roll))
+        poses.append(advance(follower, wrist, following))
         ms.append(1000 * (time.perf_counter() - t0))
         targets.append(wrist.target)
         blocked.append(follower.blocked)
@@ -120,43 +145,166 @@ def report(path, speeds, mirror):
     print("gap = gripper to sphere, step time = slowest 1% (must stay under 20 ms)")
 
 
-def live(speed):
-    arm = make_arm(speed)
-    marker = arm.model.geom("target_marker").id
-    follower, wrist, link = Follower(arm), WristMap(), WristReceiver()
-    following, last_print = False, 0.0
-    print(f"SIM only, up to {speed:.0f} deg/s. Waiting for the tracker or a recording. Close the viewer to stop.")
+def viewer_process(to_viewer, beat):
+    """The window, in its own process: the arm's safety never depends on it. Shared memory,
+    so neither side can block the other. to_viewer = [pose (5), sphere (3), following]."""
     try:
+        arm = SO101()
+        marker = arm.model.geom("target_marker").id
         with mujoco.viewer.launch_passive(arm.model, arm.data) as viewer:
             with viewer.lock():
                 viewer.cam.lookat[:] = [0.15, 0, 0.15]
                 viewer.cam.azimuth, viewer.cam.elevation, viewer.cam.distance = 180, -30, 1.0
             while viewer.is_running():
-                t0 = time.perf_counter()
-                message = link.newest()
-                if message is not None:
-                    following = message["tracked"] and message["follow"]
-                    wrist.update(message["move"], message["roll"], following, message["mirror"])
-                elif link.silent() and following:
-                    following = False
-                    wrist.update(None, None, False)
-                with viewer.lock():                  # the solver uses the same data the viewer draws
-                    q = follower.step(wrist.target, wrist.roll)
-                    arm.data.mocap_pos[0] = wrist.target
-                    arm.model.geom_rgba[marker] = GREEN if following else GRAY
-                    arm._set(q)
-                    gap = 100 * np.linalg.norm(arm.data.site_xpos[arm.ee] - wrist.target)
+                state = np.array(to_viewer[:])
+                with viewer.lock():
+                    arm.data.mocap_pos[0] = state[N:N + 3]
+                    arm.model.geom_rgba[marker] = GREEN if state[-1] else GRAY
+                    arm._set(state[:N])
                     draw_extras(viewer.user_scn, [])
                 viewer.sync()
-                if t0 - last_print > 0.25:
-                    print(f"{'following' if following else 'holding  '}  gap to sphere {gap:5.1f} cm"
-                          f"   rotation {wrist.roll:+5.0f} deg  {'WAITING: unsafe' if follower.blocked else '':16s}",
-                          end="\r", flush=True)
-                    last_print = t0
-                time.sleep(max(0.0, arm.lim.dt - (time.perf_counter() - t0)))
+                beat.value += 1
+                time.sleep(arm.lim.dt)
+    except KeyboardInterrupt:
+        pass
+
+
+def follow(follower, link, proc, to_viewer, beat, flat, real=None):
+    """Follow the wrist until the viewer is gone: closed, crashed, or frozen for 1 s."""
+    arm, wrist, following, last_print = follower.arm, WristMap(), False, 0.0
+    to_viewer[:] = [*follower.q, *CENTER, 0.0]
+    t_start = time.perf_counter()
+    while beat.value == 0:                           # the window takes a few seconds to open
+        if not proc.is_alive() or time.perf_counter() - t_start > 60:
+            print("viewer did not start")
+            return
+        time.sleep(0.05)
+    print("following. Hold space in the tracker window. Close the viewer to finish.")
+    last_beat, last_heard = 0, time.perf_counter()
+    while True:
+        t0 = time.perf_counter()
+        if beat.value != last_beat:
+            last_beat, last_heard = beat.value, t0
+        if not proc.is_alive() or t0 - last_heard > 1.0:
+            print("\nviewer closed" if not proc.is_alive() else "\nviewer stopped responding")
+            return
+        message = link.newest()
+        if message is not None:
+            move, roll = message["move"], message["roll"]
+            if flat:
+                move, roll = flatten(move, roll)
+            following = bool(message["tracked"] and message["follow"] and np.isfinite(move).all())
+            wrist.update(move, roll, following, message["mirror"])
+        elif link.silent() and following:
+            following = False
+            wrist.update(None, None, False)
+        q = advance(follower, wrist, following)
+        if real is not None:
+            real.command_q(q)
+        to_viewer[:] = [*q, *wrist.target, float(following)]
+        if t0 - last_print > 0.25:
+            gap = 100 * np.linalg.norm(arm.fk(q) - wrist.target)
+            print(f"{'following' if following else 'holding  '}  gap to sphere {gap:5.1f} cm"
+                  f"   rotation {wrist.roll:+5.0f} deg  {'WAITING: unsafe' if follower.blocked else '':16s}",
+                  end="\r", flush=True)
+            last_print = t0
+        time.sleep(max(0.0, arm.lim.dt - (time.perf_counter() - t0)))
+
+
+def run_follow(follower, flat, real=None):
+    """Open the viewer, follow, and make sure the viewer is gone afterwards."""
+    link = WristReceiver()
+    to_viewer, beat = mp.Array("d", N + 4), mp.Value("L", 0)
+    proc = mp.Process(target=viewer_process, args=(to_viewer, beat), daemon=True)
+    proc.start()
+    try:
+        follow(follower, link, proc, to_viewer, beat, flat, real)
     finally:
         link.close()
-    print("\nviewer closed")
+        proc.join(timeout=2)
+        if proc.is_alive():
+            proc.terminate()
+
+
+def back_to_middle(follower, real, timeout=20.0):
+    """Drive the arm from anywhere in the zone to its middle, with the same checked steps."""
+    dt = follower.arm.lim.dt
+    for _ in range(int(timeout / dt)):
+        t0 = time.perf_counter()
+        q = follower.step(CENTER, 0.0)
+        real.command_q(q)
+        if np.linalg.norm(follower.arm.fk(q) - CENTER) < 0.005 and abs(q[ROLL] - follower.home[ROLL]) < 0.02:
+            return
+        time.sleep(max(0.0, dt - (time.perf_counter() - t0)))
+    raise RuntimeError("could not get back to the middle of the zone")
+
+
+def real_session(follower, real, q_rest, leave, do_follow):
+    """The whole real-arm run. Any problem raises, and run_real() then stops and holds."""
+    from so101_execute import run_move
+    arm = follower.arm
+
+    def move_to(name, q_goal, q_from):
+        plan = arm.plan_joints(q_goal, q_from)
+        if not plan.ok:
+            raise RuntimeError(f"no safe way {name}: " + "; ".join(plan.problems))
+        run_move(arm, real, name, plan)
+
+    real.hold_here()                                 # torque on, goal = present: no jump
+    time.sleep(0.5)
+    jump = np.degrees(np.abs(real.read_q() - q_rest)).max()
+    if jump > 3:
+        raise RuntimeError(f"arm moved {jump:.1f} deg on torque-on")
+    run_move(arm, real, "rest -> READY", leave)
+    move_to("READY -> middle", follower.home, READY)
+
+    do_follow()
+
+    back_to_middle(follower, real)
+    move_to("middle -> READY", READY, follower.q)
+    run_move(arm, real, "READY -> rest", Plan(True, q_rest, leave.times, leave.traj[::-1].copy()))
+    err = np.degrees(np.abs(real.read_q() - q_rest)).max()
+    if err > 5:
+        raise RuntimeError(f"back at rest but {err:.1f} deg off: not releasing automatically")
+    real.release()
+    print("back at rest, torque off")
+
+
+def run_real(speed, port):
+    try:
+        from so101_real import RealSO101
+    except ImportError:
+        print("lerobot is not installed here: run --execute on the machine the arm is plugged into")
+        return
+    arm = make_arm(speed)
+    follower = Follower(arm)
+    with RealSO101(port=port) as real:
+        torque = real.torque_enabled()
+        if any(torque[j] for j in ARM_JOINTS):
+            print("arm motors already have torque on:", torque, "\nrefusing: start from a released arm at rest")
+            return
+        q_rest = real.read_q()
+        print("real arm at (deg):", np.round(np.degrees(q_rest), 1))
+        leave = arm.plan_joints(READY, q_rest, leaving_rest=True)
+        if not leave.ok:
+            print("PLAN REJECTED (rest -> READY):", *leave.problems, sep="\n  - ")
+            return
+        print(f"\nREAL ARM WILL MOVE (torque on) to the middle of the zone, then follow your hand at <= {speed:.0f} deg/s.")
+        print("Left/right and up/down only. Clear the area, keep a hand near the power switch.")
+        if input("Type 'go' to start (anything else cancels): ").strip().lower() != "go":
+            print("cancelled, arm untouched")
+            return
+        try:
+            real_session(follower, real, q_rest, leave, lambda: run_follow(follower, True, real))
+        except (KeyboardInterrupt, Exception) as e:
+            try:
+                real.stop_and_hold()
+            finally:
+                print(f"\nSTOPPED: {type(e).__name__}: {e}")
+                print("Arm is HOLDING its position (torque on).")
+                input("Support the arm with your hand, then press Enter to release torque...")
+                real.release()
+                print("torque off")
 
 
 def main():
@@ -164,11 +312,20 @@ def main():
     ap.add_argument("--speed", type=float, help=f"max joint speed, deg/s (default {SPEED:.0f})")
     ap.add_argument("--report", metavar="CSV", help="measure how well a recording is followed, no window")
     ap.add_argument("--mirror", action="store_true", help="mirror mode for --report")
+    ap.add_argument("--flat", action="store_true", help="only left/right and up/down, no wrist rotation")
+    ap.add_argument("--execute", action="store_true", help="the REAL arm follows (always --flat for now)")
+    ap.add_argument("--port", help="arm serial port (default: COM3 on Windows, /dev/ttyACM0 on Linux)")
     args = ap.parse_args()
+    speed = args.speed or SPEED
+    if args.execute and (args.report or speed > MAX_REAL_SPEED):
+        ap.error(f"--execute can't be used with --report or above {MAX_REAL_SPEED:.0f} deg/s")
     if args.report:
         report(args.report, [args.speed] if args.speed else [20, 40, 60, 90], args.mirror)
+    elif args.execute:
+        run_real(speed, args.port)
     else:
-        live(args.speed or SPEED)
+        print(f"SIM only, up to {speed:.0f} deg/s. Opening the viewer...")
+        run_follow(Follower(make_arm(speed)), args.flat)
 
 
 if __name__ == "__main__":

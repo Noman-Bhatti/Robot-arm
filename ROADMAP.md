@@ -35,15 +35,11 @@ Finish each one before starting the next.
     40 deg/s (0.8 cm).
 - [x] **5. Sim arm follows live.**
   - Done when: it runs for 2 minutes, and holds still when tracking drops.
-- [ ] **5b. Fix the self-collision check** in `robot/so101_ik.py`, before the real arm follows.
-  - The 15 mm clearance is sometimes missed: 4 of 400 random poses got through, the closest
-    at 5.7 mm. Measure the gaps directly (`mj_geomDistance`) instead of relying on contacts.
-  - The fixed base has no collision shape, so hitting it is never noticed.
-  - `test_check_pose_flags_self_collision` fails: the pose is rejected, but for
-    shoulder <-> gripper instead of shoulder <-> wrist (really 9.6 mm, not reported).
-  - Following inside the safe box is not affected: smallest gap 24 mm in 500 poses.
-  - Done when: all tests pass, with new ones for both problems.
-- [ ] **6. Real arm, left/right and up/down only.** Slow, with depth fixed.
+- [x] **5b. Fix the self-collision check** in `robot/so101_ik.py`, before the real arm follows.
+  - It now measures the real gaps between parts, including the base. In 2000 random poses it
+    rejects everything it did before plus 10 it used to miss.
+- [ ] **6. Real arm, left/right and up/down only.** Slow, with depth and wrist
+  rotation fixed: `python robot/so101_follow.py --execute`.
   - Done when: it follows smoothly and returns to rest safely.
 - [ ] **7. Real arm in full 3D,** then open/closed hand = open/closed claw.
   - Done when: it can pick up an object.
@@ -63,7 +59,7 @@ Finish each one before starting the next.
 - **Open/closed hand comes later.** Tracking movement and rotation comes first.
 - **The robot faces you, with two modes.** Mirror: it moves like your mirror image. Actual:
   your right is its right.
-- **The safe zone is a wedge in front of the robot,** not a box: 45 deg to each side, 16-38 cm
+- **The safe zone is a wedge in front of the robot,** not a box: 45 deg to each side, 17-38 cm
   out from its shoulder, 8-32 cm high, at a scale of 0.6. It matches what the webcam sees.
   The first box was only 10 cm deep and cut off 46% of the movement in a recording.
 - **Losing tracking means "hold still".** The teleop loop currently treats a silent
