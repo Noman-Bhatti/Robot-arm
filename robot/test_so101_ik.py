@@ -1,5 +1,6 @@
 """Safety tests for so101_ik: IK accuracy, singularity behaviour, collision and
 limit checks, trajectory velocity/acceleration limits, and the physics run."""
+import mujoco
 import numpy as np
 import pytest
 
@@ -70,11 +71,45 @@ def test_check_pose_flags_table(arm):
 
 
 def test_check_pose_flags_self_collision(arm):
-    # folded with the wrist curled back: wrist comes within clearance of the shoulder,
-    # tip still above the table, so this is a pure self-collision
+    # folded with the wrist curled back into the shoulder, tip still above the table,
+    # so this is a pure self-collision
     problems = arm.check_pose(np.radians([0, -85, 70, 90, 0]))
     assert problems and all("world" not in p and "table" not in p for p in problems)
-    assert any("shoulder <-> wrist" in p for p in problems)
+    assert any("shoulder" in p and "gripper" in p for p in problems)
+
+
+def test_close_parts_missed_by_contacts_are_flagged(arm):
+    """Poses where MuJoCo reports no contact although two parts are inside the clearance."""
+    rng = np.random.default_rng(0)
+    missed = 0
+    for q in rng.uniform(arm.lo, arm.hi, size=(1000, N)):
+        arm._set(q)
+        if arm.data.ncon == 0 and arm.closest_parts(arm.lim.clearance):
+            missed += 1
+            assert any("collision" in p for p in arm.check_pose(q))
+    assert missed > 0                                # otherwise this test checks nothing
+
+
+def test_check_pose_flags_the_base(arm):
+    """The base has no collision shape in the model, but hitting it must be noticed."""
+    rng = np.random.default_rng(0)
+    hits = 0
+    for q in rng.uniform(arm.lo, arm.hi, size=(1000, N)):
+        hits += any("base <->" in p or "<-> base" in p for p in arm.check_pose(q))
+    assert hits > 0
+
+
+def test_upper_arm_never_gets_near_the_base(arm):
+    """Why closest_parts() may skip that pair. Only two joints move the upper arm."""
+    m = arm.model
+    shapes = {b: [g for g in range(m.ngeom) if m.geom_bodyid[g] == m.body(b).id
+                  and (b == "base" or m.geom_contype[g])] for b in ("base", "upper_arm")}
+    for pan in np.linspace(arm.lo[0], arm.hi[0], 9):
+        for lift in np.linspace(arm.lo[1], arm.hi[1], 9):
+            arm._set([pan, lift, 0, 0, 0])
+            gap = min(mujoco.mj_geomDistance(m, arm.data, a, b, 0.1, None)
+                      for a in shapes["base"] for b in shapes["upper_arm"])
+            assert gap > 2 * arm.lim.clearance - 0.001
 
 
 def test_trajectory_respects_limits(arm):

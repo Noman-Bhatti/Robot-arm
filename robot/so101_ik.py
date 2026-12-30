@@ -28,7 +28,7 @@ N = len(ARM_JOINTS)
 # Compact, collision-free pose (>=15 mm clearance) used as the sim's start/home.
 # NOT the zero pose: q = 0 is the arm stretched out horizontally at full reach.
 # When moving to hardware, the start pose is read from the arm instead.
-REST = np.radians([0.0, -90.0, 60.0, 80.0, 0.0])
+REST = np.radians([0.0, -90.0, 60.0, 75.0, 0.0])
 
 # Pose the REAL arm goes to first, out of its folded rest. Same side as the real
 # rest (wrist negative) so leaving rest is a short ~25 deg move, not a wrist flip.
@@ -92,6 +92,7 @@ class SO101:
         self.force_limit = np.abs(self.model.actuator_forcerange[self.act]).max(axis=1)
         # MuJoCo reports a contact when dist < margin1 + margin2, so half each.
         self.model.geom_margin[:] = self.lim.clearance / 2
+        self.pairs = self._self_collision_pairs()
         # Workspace bound: max tip distance from a fixed point on the pan axis at
         # shoulder height, sampled over the (margin-reduced) joint ranges.
         self._set(np.zeros(N))
@@ -158,6 +159,45 @@ class SO101:
         return IKResult(q, False, err, max_iter, f"did not converge: {err*1000:.1f} mm error left")
 
     # ---------- safety checks ----------
+    def _self_collision_pairs(self):
+        """Every two shapes of the arm that must stay apart, as two arrays of geom ids.
+        Parts joined by a joint always touch, so those are left out. The fixed base has
+        no collision shape in the model, so its visible shape is used. That one is slow to
+        measure, so the upper arm is left out: it can't get within 30 mm of the base."""
+        m = self.model
+        base, upper_arm = m.body("base").id, m.body("upper_arm").id
+        geoms = [g for g in range(m.ngeom) if m.geom_bodyid[g] == base
+                 or (m.geom_contype[g] and m.geom_bodyid[g] != 0)]
+
+        def part(g):                                 # the moving part this shape is fixed to
+            b = m.geom_bodyid[g]
+            return base if b == base else m.body_weldid[b]
+
+        def joined(a, b):
+            return a == b or m.body_parentid[a] == b or m.body_parentid[b] == a or {a, b} == {base, upper_arm}
+
+        pairs = [(g, h) for i, g in enumerate(geoms) for h in geoms[i + 1:] if not joined(part(g), part(h))]
+        return np.array(pairs).T
+
+    def closest_parts(self, limit):
+        """(gap in m, part, part) for the closest two parts nearer than limit, or None.
+        For the pose last set with _set(). Measured directly, because MuJoCo's contact list
+        sometimes leaves out parts that are close but not touching."""
+        m, d = self.model, self.data
+        g1, g2 = self.pairs
+        # quick first pass: put an upright box around every shape. The real gap is never
+        # smaller than the gap between the boxes, so far-apart pairs can be skipped.
+        R = d.geom_xmat.reshape(-1, 3, 3)
+        middle = d.geom_xpos + (R @ m.geom_aabb[:, :3, None])[:, :, 0]
+        half = (np.abs(R) @ m.geom_aabb[:, 3:, None])[:, :, 0]
+        apart = (np.abs(middle[g1] - middle[g2]) - half[g1] - half[g2]).max(axis=1)
+        best = None
+        for a, b in zip(g1[apart < limit], g2[apart < limit]):
+            gap = mujoco.mj_geomDistance(m, d, a, b, limit, None)
+            if gap < limit and (best is None or gap < best[0]):
+                best = (gap, m.body(m.geom_bodyid[a]).name, m.body(m.geom_bodyid[b]).name)
+        return best
+
     def check_pose(self, q):
         """Return a list of problems with pose q (empty list = safe)."""
         problems = []
@@ -170,12 +210,19 @@ class SO101:
         tip_z = self.data.site_xpos[self.ee][2]
         if tip_z < self.lim.min_tip_z:
             problems.append(f"tip at z={tip_z*1000:.0f} mm is below the {self.lim.min_tip_z*1000:.0f} mm table margin")
-        for c in self.data.contact[:self.data.ncon]:
-            b1 = self.model.body(self.model.geom_bodyid[c.geom1]).name
-            b2 = self.model.body(self.model.geom_bodyid[c.geom2]).name
-            problems.append(f"collision/clearance: {b1} <-> {b2} gap {c.dist*1000:.1f} mm "
-                            f"(< {self.lim.clearance*1000:.0f} mm)")
-            break                                            # one is enough to reject
+        # contacts cover the table, and are kept as a second opinion on the arm itself
+        found = [(c.dist, self.model.body(self.model.geom_bodyid[c.geom1]).name,
+                  self.model.body(self.model.geom_bodyid[c.geom2]).name)
+                 for c in self.data.contact[:self.data.ncon]]
+        clearance = 2 * self.model.geom_margin.max()         # so101_mirror.py sets the margin to 0
+        closest = self.closest_parts(clearance)
+        table = [f for f in found if "world" in f[1:]]
+        arm = [f for f in found if "world" not in f[1:]] + ([closest] if closest else [])
+        for group in (table, arm):                           # the closest one of each is enough
+            if group:
+                gap, b1, b2 = min(group)
+                problems.append(f"collision/clearance: {b1} <-> {b2} gap {gap*1000:.1f} mm "
+                                f"(< {clearance*1000:.0f} mm)")
         torque = np.abs(self.data.qfrc_bias[self.dofadr])   # qvel = 0 -> pure gravity
         frac = torque / self.force_limit
         for i in np.flatnonzero(frac > self.lim.max_torque_frac):
