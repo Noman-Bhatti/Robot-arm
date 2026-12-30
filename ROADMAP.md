@@ -63,6 +63,9 @@ Finish each one before starting the next.
 - **Open/closed hand comes later.** Tracking movement and rotation comes first.
 - **The robot faces you, with two modes.** Mirror: it moves like your mirror image. Actual:
   your right is its right.
+- **The safe zone is a wedge in front of the robot,** not a box: 45 deg to each side, 16-38 cm
+  out from its shoulder, 8-32 cm high, at a scale of 0.6. It matches what the webcam sees.
+  The first box was only 10 cm deep and cut off 46% of the movement in a recording.
 - **Losing tracking means "hold still".** The teleop loop currently treats a silent
   viewer as "finished, go home", so the camera needs a separate tracking-lost state.
 - **Run the camera code in Windows Python.** WSL2 doesn't normally see webcams.

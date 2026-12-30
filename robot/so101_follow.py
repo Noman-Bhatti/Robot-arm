@@ -21,6 +21,9 @@ from so101_ik import N, READY, SO101, Limits, Plan
 from so101_wrist import CENTER, GRAY, GREEN, WristMap, WristReceiver, draw_extras
 
 ROLL = N - 1                     # wrist_roll is the last arm joint: it follows your palm directly
+# The arm shape it starts from and prefers: gripper level, tilted a little down. With the
+# gripper tilted up instead, the arm folds up and gets stuck on low, close targets.
+SHAPE = np.radians([0.0, -40.0, 38.0, 18.0, 0.0])
 SPEED = 20.0                     # deg/s, same default as the real arm in so101_teleop.py
 
 
@@ -29,10 +32,10 @@ class Follower:
 
     def __init__(self, arm):
         self.arm = arm
-        start = arm.plan(CENTER, READY)
+        self.home = arm.ik(CENTER, SHAPE, tol=2e-3).q
+        start = arm.plan_joints(self.home, READY)    # is there a safe way there?
         if not start.ok:
-            raise RuntimeError("can't reach the middle of the box: " + "; ".join(start.problems))
-        self.home = start.q_goal                     # also the arm shape it prefers to keep
+            raise RuntimeError("can't get to the middle of the safe zone: " + "; ".join(start.problems))
         self.q = self.home.copy()
         self.blocked = False
 

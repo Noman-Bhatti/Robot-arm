@@ -1,18 +1,20 @@
-"""Tests for the wrist -> robot mapping: directions, no jumps, and the safe box."""
+"""Tests for the wrist -> robot mapping: directions, no jumps, and the safe zone."""
 import csv
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from so101_ik import READY, SO101
-from so101_wrist import BOX_HI, BOX_LO, CENTER, DEADBAND, ROLL_LIMIT, SCALE, WristMap
+from so101_wrist import (CENTER, DEADBAND, HEIGHT, REACH, ROLL_LIMIT, SCALE, SHOULDER, SIDE, WristMap,
+                         clamp, zone_point)
 
 RECORDINGS = sorted((Path(__file__).parent.parent / "camera/recordings").glob("*.csv"))
 
 
-def in_box(p):
-    return np.all(p >= BOX_LO - 1e-9) and np.all(p <= BOX_HI + 1e-9)
+def in_zone(p):
+    x, y = p[:2] - SHOULDER
+    return (REACH[0] - 1e-9 <= np.hypot(x, y) <= REACH[1] + 1e-9 and abs(np.arctan2(y, x)) <= SIDE + 1e-9
+            and HEIGHT[0] - 1e-9 <= p[2] <= HEIGHT[1] + 1e-9)
 
 
 @pytest.mark.parametrize("move, axis, sign", [
@@ -62,7 +64,7 @@ def test_no_jump_when_clutch_is_pressed_again():
 def test_small_drift_is_ignored():
     w = WristMap()
     w.update([0, 0, 0], 0, True)
-    w.update([0.9, 0, 0], 0, True)                   # 4.5 mm on the robot
+    w.update([0.8, 0, 0], 0, True)                   # 4.8 mm on the robot
     assert w.target == pytest.approx(CENTER)
 
 
@@ -75,24 +77,26 @@ def test_wild_rotation_readings_do_not_add_up():
 
 
 @pytest.mark.parametrize("path", RECORDINGS, ids=lambda p: p.name)
-def test_recordings_stay_in_the_box(path):
+def test_recordings_stay_in_the_zone(path):
     w = WristMap()
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             move = [float(row["smooth_" + n] or "nan") for n in ("right", "up", "forward")]
             w.update(move, float(row["smooth_roll"] or "nan"), row["tracked"] == "1")
-            assert in_box(w.target)                  # NaN would fail here too
+            assert in_zone(w.target)                 # NaN would fail here too
 
 
-def test_arm_can_safely_reach_the_whole_box():
-    arm = SO101()
-    middle = arm.plan(CENTER, READY)
-    assert middle.ok, middle.problems
-    failed = []
-    for x in np.linspace(BOX_LO[0], BOX_HI[0], 4):
-        for y in np.linspace(BOX_LO[1], BOX_HI[1], 5):
-            for z in np.linspace(BOX_LO[2], BOX_HI[2], 4):
-                plan = arm.plan([x, y, z], middle.q_goal, n_random_seeds=0, tol=2e-3)
-                if not plan.ok:
-                    failed.append(f"({x:.2f}, {y:.2f}, {z:.2f}): {plan.problems[-1]}")
-    assert not failed, f"{len(failed)} of 80 points:\n" + "\n".join(failed)
+def test_clamp_keeps_inside_points_and_moves_outside_ones_in():
+    for reach in np.linspace(*REACH, 5):
+        for side in np.linspace(-SIDE, SIDE, 5):
+            p = zone_point(reach, side, 0.2)
+            assert clamp(p) == pytest.approx(p)
+    for p in np.random.default_rng(0).uniform(-1, 1, size=(500, 3)):
+        assert in_zone(clamp(p))
+
+
+def test_clamp_has_no_sudden_jumps():
+    # sweep sideways right past the shoulder, where the angle could flip
+    for x in (-0.1, 0.0, 0.05, 0.1):
+        path = np.array([clamp(np.array([x, y, 0.2])) for y in np.linspace(-0.3, 0.3, 601)])
+        assert np.linalg.norm(np.diff(path, axis=0), axis=1).max() < 0.005      # for 1 mm steps

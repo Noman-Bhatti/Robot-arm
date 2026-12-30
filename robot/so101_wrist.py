@@ -11,7 +11,7 @@ picked in the tracker window (or --mirror when playing a recording):
   actual   like a person facing you: your right is ITS right, so the left of the screen
 
 Green sphere = following. Gray = holding (space released, arm lost, or nothing is sending).
-The see-through box is the safe area: the sphere can't leave it. The dots are its path.
+The blue outline is the safe zone in front of the robot: the sphere can't leave it. The dots are its path.
 
 Both programs must run in Windows, or both in WSL: the link is local to one of them.
 """
@@ -29,18 +29,37 @@ from so101_ik import READY, SO101
 ADDRESS = ("127.0.0.1", 5005)    # the same in camera/wrist_link.py
 STALE = 0.3                      # s without a message = hold
 
-SCALE = 0.5                      # robot movement / your movement
+SCALE = 0.6                      # robot movement / your movement
 DEADBAND = 0.005                 # m, ignore smaller sphere movements (tracking drift)
-BOX_LO = np.array([0.20, -0.15, 0.08])       # m, safe area: x forward, y left, z up
-BOX_HI = np.array([0.30, 0.15, 0.28])
+# Safe zone: a wedge around the robot's shoulder, about as wide as a webcam can follow
+SHOULDER = np.array([0.0388, 0.0])           # m, x and y of the axis the arm turns around
+REACH = (0.16, 0.38)                         # m, how far out from the shoulder
+SIDE = np.radians(45)                        # to each side of straight ahead
+HEIGHT = (0.08, 0.32)                        # m above the table
 ROLL_LIMIT = 150                 # deg, the wrist_roll joint turns about -157..163
-CENTER = (BOX_LO + BOX_HI) / 2
 TO_ROBOT = np.array([[0, 0, 1],              # x = your forward
                      [-1, 0, 0],             # y = minus your right
                      [0, 1, 0]])             # z = your up
 
 GREEN = [0.1, 0.9, 0.1, 0.8]
 GRAY = [0.6, 0.6, 0.6, 0.8]
+
+
+def zone_point(reach, side, height):
+    """A point given as distance out (m), angle to the side (rad) and height (m)."""
+    return np.array([SHOULDER[0] + reach * np.cos(side), SHOULDER[1] + reach * np.sin(side), height])
+
+
+CENTER = zone_point(sum(REACH) / 2, 0.0, sum(HEIGHT) / 2)
+
+
+def clamp(p):
+    """p itself if it is in the safe zone, otherwise a point on the zone's edge."""
+    x, y = p[:2] - SHOULDER
+    # Inside the zone x is never below this. Using it as a minimum stops the angle from
+    # flipping from one side to the other when p is right next to the shoulder.
+    side = np.clip(np.arctan2(y, max(x, REACH[0] * np.cos(SIDE))), -SIDE, SIDE)
+    return zone_point(np.clip(np.hypot(max(x, 0.0), y), *REACH), side, np.clip(p[2], *HEIGHT))
 
 
 class WristMap:
@@ -67,11 +86,11 @@ class WristMap:
         if self.start is None:
             self.start = (move, self.target.copy())
         wrist0, target0 = self.start
-        want = np.clip(target0 + SCALE * TO_ROBOT @ (move - wrist0) / 100, BOX_LO, BOX_HI)
+        want = clamp(target0 + SCALE * TO_ROBOT @ (move - wrist0) / 100)
         step = want - self.target
         size = np.linalg.norm(step)
         if size > DEADBAND:                          # trail behind by DEADBAND: no jumps
-            self.target = self.target + step * (1 - DEADBAND / size)
+            self.target = clamp(self.target + step * (1 - DEADBAND / size))
 
         if np.isfinite(roll):                        # NaN = hand not seen yet
             if self.start_roll is None:
@@ -105,16 +124,30 @@ class WristReceiver:
 
 
 def draw_extras(scene, path):
-    """The safe box and the sphere's path, drawn on top of the model."""
-    def add(kind, size, pos, color):
-        mujoco.mjv_initGeom(scene.geoms[scene.ngeom], kind, np.array(size, float), np.array(pos, float),
-                            np.eye(3).flatten(), np.array(color, np.float32))
+    """The safe zone's outline and the sphere's path, drawn on top of the model."""
+    def new_geom(kind, color):
+        geom = scene.geoms[scene.ngeom]
+        mujoco.mjv_initGeom(geom, kind, np.full(3, 0.003), np.zeros(3), np.eye(3).flatten(),
+                            np.array(color, np.float32))
         scene.ngeom += 1
+        return geom
+
+    def line(points):
+        for a, b in zip(points, points[1:]):
+            geom = new_geom(mujoco.mjtGeom.mjGEOM_CAPSULE, [0.2, 0.5, 1, 0.6])
+            mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.0015, a, b)
 
     scene.ngeom = 0
     for p in path:
-        add(mujoco.mjtGeom.mjGEOM_SPHERE, [0.003] * 3, p, [1, 0.6, 0, 1])
-    add(mujoco.mjtGeom.mjGEOM_BOX, (BOX_HI - BOX_LO) / 2, CENTER, [0.2, 0.5, 1, 0.12])
+        new_geom(mujoco.mjtGeom.mjGEOM_SPHERE, [1, 0.6, 0, 1]).pos[:] = p
+    for height in HEIGHT:
+        for reach in REACH:
+            line([zone_point(reach, side, height) for side in np.linspace(-SIDE, SIDE, 13)])
+        for side in (-SIDE, SIDE):
+            line([zone_point(reach, side, height) for reach in REACH])
+    for reach in REACH:
+        for side in (-SIDE, SIDE):
+            line([zone_point(reach, side, height) for height in HEIGHT])
 
 
 def main():

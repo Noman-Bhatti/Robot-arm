@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from so101_follow import ROLL, Follower, follow_recording, make_arm
-from so101_wrist import BOX_HI, BOX_LO
+from so101_wrist import HEIGHT, REACH, SIDE, zone_point
 
 RECORDING = Path(__file__).parent.parent / "camera/recordings/20261226-180947.csv"
 
@@ -36,14 +36,15 @@ def test_same_recording_gives_the_same_motion(arm, run):
 
 
 @pytest.mark.parametrize("roll", [0, 90, -90])
-def test_reaches_the_corners_of_the_box(arm, roll):
+def test_reaches_the_whole_zone(arm, roll):
     follower = Follower(arm)
-    for x in (BOX_LO[0], BOX_HI[0]):
-        for y in (BOX_LO[1], BOX_HI[1]):
-            for z in (BOX_LO[2], BOX_HI[2]):
-                for _ in range(400):                 # 8 s to get to each corner
-                    q = follower.step(np.array([x, y, z]), roll)
-                assert np.linalg.norm(arm.fk(q) - [x, y, z]) < 0.01, f"corner {x, y, z}"
+    for reach in np.linspace(*REACH, 3):
+        for side in np.linspace(-SIDE, SIDE, 3):
+            for height in np.linspace(*HEIGHT, 3):
+                target = zone_point(reach, side, height)
+                for _ in range(300):                 # 6 s to get to each point
+                    q = follower.step(target, roll)
+                assert np.linalg.norm(arm.fk(q) - target) < 0.01, f"reach {reach}, side {side}, height {height}"
                 assert np.degrees(q[ROLL] - follower.home[ROLL]) == pytest.approx(roll, abs=1)
 
 
