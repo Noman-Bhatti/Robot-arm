@@ -33,7 +33,7 @@ SCALE = 0.6                      # robot movement / your movement
 DEADBAND = 0.005                 # m, ignore smaller sphere movements (tracking drift)
 # Safe zone: a wedge around the robot's shoulder, about as wide as a webcam can follow
 SHOULDER = np.array([0.0388, 0.0])           # m, x and y of the axis the arm turns around
-REACH = (0.16, 0.38)                         # m, how far out from the shoulder
+REACH = (0.17, 0.38)                         # m, how far out from the shoulder
 SIDE = np.radians(45)                        # to each side of straight ahead
 HEIGHT = (0.08, 0.32)                        # m above the table
 ROLL_LIMIT = 150                 # deg, the wrist_roll joint turns about -157..163
