@@ -39,8 +39,11 @@ Finish each one before starting the next.
   - It now measures the real gaps between parts, including the base. In 2000 random poses it
     rejects everything it did before plus 10 it used to miss.
 - [ ] **6. Real arm, left/right and up/down only.** Slow, with depth and wrist
-  rotation fixed: `python robot/so101_follow.py --execute`.
+  rotation fixed: `python robot/so101_follow.py --execute --flat`.
   - Done when: it follows smoothly and returns to rest safely.
+  - Works in left/right and up/down (2026-12-30). Depth is unlocked next, rotation still locked.
+  - **To fix: the elbow sags.** It settles 3-5 deg from its command, which puts the gripper
+    about 2.4 cm too low. The sim doesn't show this. `--execute` prints the sag at the end.
 - [ ] **7. Real arm in full 3D,** then open/closed hand = open/closed claw.
   - Done when: it can pick up an object.
 

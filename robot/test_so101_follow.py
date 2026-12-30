@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from so101_follow import ROLL, Follower, advance, flatten, follow_recording, make_arm, real_session
+from so101_follow import ROLL, Follower, SagLog, advance, follow_recording, lock, make_arm, real_session
 from so101_ik import READY
 from so101_wrist import HEIGHT, REACH, SIDE, WristMap, zone_point
 
@@ -75,9 +75,28 @@ def test_flat_ignores_depth_and_rotation():
     w = WristMap()
     start = w.target.copy()
     for forward, roll in ((-60, 0), (-40, 90), (-80, -90)):
-        w.update(*flatten([0, 0, forward], roll), True)
+        w.update(*lock([0, 0, forward], roll, True, False), True)
     assert w.target == pytest.approx(start)
     assert w.roll == 0
+
+
+def test_no_roll_keeps_depth_but_not_rotation():
+    w = WristMap()
+    start = w.target.copy()
+    w.update(*lock([0, 0, -60], 0, False, True), True)
+    w.update(*lock([0, 0, -50], 90, False, True), True)      # 10 cm towards the camera
+    assert w.target[0] > start[0] + 0.04 and w.target[1:] == pytest.approx(start[1:])
+    assert w.roll == 0
+
+
+def test_sag_is_only_measured_while_standing_still(arm):
+    log, q, sag = SagLog(arm), Follower(arm).home, np.radians([0, 0, 4, 0, 0])
+    for k in range(50):                                      # moving: must not count
+        log.add(q + 0.001 * k, q)
+    assert not log.rows
+    for _ in range(50):
+        log.add(q, q - sag)
+    assert log.rows and np.allclose(np.array(log.rows)[:, 2:], [0, 0, 4, 0, 0])
 
 
 class FakeArm:
